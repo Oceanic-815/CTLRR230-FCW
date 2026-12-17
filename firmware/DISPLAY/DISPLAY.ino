@@ -165,6 +165,9 @@ unsigned long lastHeartbeatMs=0;
 // The attitude page is shown below 27 km/h and stays active until 30 km/h.
 // Door warning and RADAR OFF have higher priority.
 bool imuOk=false;
+bool gyroBiasValid=false, gyroSampleValid=false;
+unsigned long gyroSampleMs=0;
+float currentYawDps=0.0f;
 struct ImuVec3 { float x,y,z; };
 ImuVec3 imuAcc={0,0,0};
 float attitudeRoll=0.0f;
@@ -253,7 +256,7 @@ static bool readGyroDirect(float &gx,float &gy,float &gz){
 
 
 void updateImu(){
-  if(!imuOk || !attitudeCalibrated)return;
+  if(!imuOk || !attitudeCalibrated){gyroSampleValid=false;return;}
 
   unsigned long now=micros();
   if(lastFusionUs && (now-lastFusionUs)<8000)return; // ~125 Hz max
@@ -262,6 +265,7 @@ void updateImu(){
   if(dt>0.05f)dt=0.05f;
 
   float ax,ay,az,wx,wy,wz;
+  gyroSampleValid=false;
   if(!readAccelDirect(ax,ay,az) || !readGyroDirect(wx,wy,wz))return;
   imuAcc.x=ax; imuAcc.y=ay; imuAcc.z=az;
 
@@ -277,6 +281,9 @@ void updateImu(){
   // Confirmation and smoothing still reject brief steering corrections.
   const bool driving=linkOk && ui.gpsState==2 && ui.gpsSpeed>=30.0f;
   float yaw=ROAD_YAW_SIGN*yawVerticalDps;
+  currentYawDps=yaw; // signed, bias-corrected vertical rate before turn confirmation
+  gyroSampleMs=millis();
+  gyroSampleValid=gyroBiasValid && isfinite(yaw);
   // Fast release to straight, slower acquisition to reject vibration.
   const float yawTau=(fabsf(yaw)<fabsf(yawFilteredDps) || yaw*yawFilteredDps<0.0f)
       ?0.12f:0.35f;
@@ -841,9 +848,9 @@ void sendCmd(uint8_t cmd){
   Serial0.write(p,3);
 }
 
-// DYNAMIC_LANE_V2: reverse-direction telemetry, 20 Hz, 9 bytes.
+// DYNAMIC_LANE_V2: reverse-direction telemetry, 20 Hz, 19 bytes.
 // Does not alter UiFrame, which continues at its original 30 Hz.
-const uint8_t CMD_LANE_YAW=0x40;
+const uint8_t CMD_LANE_YAW=0x42;
 unsigned long lastLaneYawTxMs=0;
 uint16_t laneYawCrc16(const uint8_t *data,size_t len){
   uint16_t crc=0xFFFF;
@@ -855,17 +862,27 @@ uint16_t laneYawCrc16(const uint8_t *data,size_t len){
 }
 void sendLaneYaw(){
   const unsigned long now=millis();
-  if(now-lastLaneYawTxMs<50)return;
+  static bool wasValid=false,wasTurning=false;
+  const bool valid=imuOk && attitudeCalibrated && gyroSampleValid &&
+                   now-gyroSampleMs<=50 && isfinite(yawFilteredDps) &&
+                   linkOk && now-lastFrameMs<=100;
+  // Report loss of validity or entry into a strong turn without waiting 50 ms.
+  const bool turning=valid && fabsf(currentYawDps)>1.5f;
+  if(now-lastLaneYawTxMs<50 && !(wasValid && !valid) && !(turning && !wasTurning))return;
+  wasTurning=turning;
+  wasValid=valid;
   lastLaneYawTxMs=now;
-  // No confirmed turn -> zero yaw. Invalid IMU -> WROOM receives zero.
-  const bool valid=imuOk && attitudeCalibrated && linkOk &&
-                   ui.gpsState==2 && ui.gpsSpeed>=30.0f &&
-                   yawTurnSeconds>=ROAD_TURN_CONFIRM_SEC && yawTurnSign!=0;
-  const float yaw=valid ? yawFilteredDps : 0.0f;
-  uint8_t packet[9]={CMD_MAGIC1,CMD_MAGIC2,CMD_LANE_YAW};
-  memcpy(packet+3,&yaw,sizeof(yaw));
-  const uint16_t crc=laneYawCrc16(packet+2,5);
-  packet[7]=(uint8_t)crc;packet[8]=(uint8_t)(crc>>8);
+  const bool turn=valid && ui.gpsState==2 && ui.gpsSpeed>=30.0f &&
+                  yawTurnSeconds>=ROAD_TURN_CONFIRM_SEC && yawTurnSign!=0;
+  const float yaw=turn ? yawFilteredDps : 0.0f;
+  const float current=valid ? currentYawDps : 0.0f;
+  uint8_t packet[19]={CMD_MAGIC1,CMD_MAGIC2,CMD_LANE_YAW,(uint8_t)valid};
+  memcpy(packet+4,&yaw,sizeof(yaw));
+  memcpy(packet+8,&ui.sequence,sizeof(ui.sequence));
+  memcpy(packet+12,&current,sizeof(current));
+  packet[16]=valid ? (uint8_t)(now-gyroSampleMs) : 0;
+  const uint16_t crc=laneYawCrc16(packet+2,15);
+  packet[17]=(uint8_t)crc;packet[18]=(uint8_t)(crc>>8);
   Serial0.write(packet,sizeof(packet));
 }
 
@@ -5237,7 +5254,7 @@ void setup(){
   // remeasured on boot; current parking slope never becomes the new zero.
   unsigned long splashStart=millis();
   loadAttitudeReference();
-  sampleAttitudeReference(false,true);
+  gyroBiasValid=sampleAttitudeReference(false,true);
   while(millis()-splashStart<2000)delay(10);
 
   gfx->fillScreen(RGB565_BLACK);
@@ -5246,6 +5263,12 @@ void setup(){
 
 
 
+}
+
+bool retryAttitudeCalibration(){
+  const bool ok=sampleAttitudeReference(true,!gyroBiasValid);
+  if(ok)gyroBiasValid=true;
+  return ok;
 }
 
 void loop(){
@@ -5297,7 +5320,10 @@ void loop(){
     calibrationRequested=false;
     // A service gesture is deliberately allowed without WROOM/radar.
     // Sampling blocks for ~1.2 s; it never writes an invalid reference.
-    bool ok=sampleAttitudeReference(true,false);
+    // Retry a failed boot bias estimate only on explicit stationary calibration.
+    gyroSampleValid=false;
+    sendLaneYaw();
+    bool ok=retryAttitudeCalibration();
     Serial.println(ok?"CALIBRATION SAVED":"CALIBRATION FAILED");
     fullRedrawNeeded=true;
   }

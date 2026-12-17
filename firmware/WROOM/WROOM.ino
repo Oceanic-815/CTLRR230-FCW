@@ -138,8 +138,13 @@ bool warning2Enabled=true;
 const unsigned long LANE_YAW_TIMEOUT_MS=300;
 float laneYawDps=0.0f;
 unsigned long laneYawRxMs=0;
-const uint8_t CMD_LANE_YAW=0x40;
-// The UART command has 0xC3 0x3C prefix, 0x40, float LE, CRC16 over type+float.
+const uint8_t CMD_LANE_YAW=0x42;
+float passByYawDps=0.0f;
+unsigned long passByYawSampleMs=0;
+bool laneYawValid=false;
+uint32_t uiSequence=0, yawEcho=0;
+const unsigned long PASSBY_LINK_MS=100; // two yaw periods
+// 0x42: valid, lane yaw, echoed UiFrame sequence, current yaw, sample age, CRC.
 
 const float FRONT_ANGLE_DEG = 1.5f;
 // v11.4: primary target stays within a narrow ego-lane corridor.
@@ -396,7 +401,7 @@ bool gpsHasFix(){return gpsHasData()&&gpsFixValid&&(millis()-lastGpsFixMs<=GPS_D
 
 float laneCenterY(float distanceM){
   if(!laneDynamicEnabled || !gpsSpeedValid || !gpsHasFix() || gpsSpeedKmh<LANE_MIN_SPEED_KMH ||
-     millis()-laneYawRxMs>LANE_YAW_TIMEOUT_MS || !isfinite(laneYawDps))return 0.0f;
+     !laneYawValid || millis()-laneYawRxMs>LANE_YAW_TIMEOUT_MS || !isfinite(laneYawDps))return 0.0f;
   const float v=gpsSpeedKmh/3.6f;
   if(v<8.33f)return 0.0f;
   const float x=fminf(distanceM,LANE_MAX_PREDICT_DIST_M);
@@ -434,14 +439,28 @@ void sendVehicleInputs(){
   setMotorolaUnsigned(d,30,1,1);setMotorolaUnsigned(d,31,1,0);sendCanFrame(0x221,d,8);
 }
 
+// Only pass-by needs a coherent pair. Keep the existing raw FCW/diagnostic path.
+void observePart(uint8_t slot,uint8_t part,uint8_t counter);
+void discardPair(uint8_t slot);
+void consumePassByPair(uint8_t i,unsigned long now);
+
 void readCan(){
   if(!canOk)return;
   twai_message_t m;
   while(twai_receive(&m,0)==ESP_OK){
-    if(m.extd||m.rtr||m.data_length_code<8)continue;
+    if(m.extd)continue;
     uint32_t id=m.identifier;
-    if(id>=0x50&&id<=0x77){radarSeen=true;lastRadarFrameMs=millis();decodePart1(id,m.data);}
-    else if(id>=0x20&&id<=0x47){radarSeen=true;lastRadarFrameMs=millis();decodePart2(id,m.data);}
+    if(m.rtr||m.data_length_code!=8){
+      if(id>=0x50&&id<=0x77)discardPair(id-0x50);
+      if(id>=0x20&&id<=0x47)discardPair(id-0x20);
+      continue;
+    }
+    if(id>=0x50&&id<=0x77){radarSeen=true;lastRadarFrameMs=millis();decodePart1(id,m.data);
+      observePart(id-0x50,1,getMotorolaUnsigned(m.data,51,4));
+    }
+    else if(id>=0x20&&id<=0x47){radarSeen=true;lastRadarFrameMs=millis();decodePart2(id,m.data);
+      observePart(id-0x20,2,getMotorolaUnsigned(m.data,51,4));
+    }
     else if(id==0x80){radarSeen=true;lastRadarFrameMs=millis();decodeStatus(m.data);}
   }
   if(millis()-lastRadarFrameMs>RADAR_CAN_TIMEOUT_MS){
@@ -461,48 +480,114 @@ struct PassByTrack {
   uint8_t motion=0;
   uint8_t samples=0;
   uint8_t consistent=0;
-  unsigned long firstMs=0, lastMs=0, observationMs=0;
+  unsigned long firstMs=0, lastMs=0;
+  uint8_t id=0xFF;
   float x=0,y=0, predictedY=0;
   bool safe=false;
 };
-PassByTrack passByTracks[256];
+// Per slot, with explicit ID ownership. No history follows a reused ID.
+struct PassByPair {
+  uint8_t mask=0, counter=0;
+  unsigned long firstPartMs=0;
+  bool consumed=false;
+};
+PassByPair pairs[40];
+PassByTrack passByTracks[40];
+const unsigned long PAIR_WINDOW_MS=50;
 const uint8_t PASSBY_MIN_SAMPLES=9;
 const uint8_t PASSBY_MIN_CONSISTENT=6;
 const unsigned long PASSBY_MIN_TRACK_MS=550;
 const unsigned long PASSBY_MAX_GAP_MS=250;
 const float PASSBY_CLEARANCE_M=5.0f;  // deliberately larger than a lane width
 
+void discardPair(uint8_t slot){
+  pairs[slot]=PassByPair();
+  passByTracks[slot]=PassByTrack();
+}
+
 void resetPassByTracks(){
-  for(auto &h:passByTracks)h=PassByTrack();
+  for(uint8_t i=0;i<40;i++)discardPair(i);
+}
+
+void observePart(uint8_t slot,uint8_t part,uint8_t counter){
+  const RadarTarget &t=targets[slot];
+  PassByPair &p=pairs[slot];
+  PassByTrack &h=passByTracks[slot];
+  const unsigned long now=t.lastMs;
+  if((part==1 && (!t.valid || t.exstProb<90.0f)) ||
+     (part==2 && (!t.measured || (t.type!=1 && t.type!=2)))){
+    discardPair(slot);
+    return;
+  }
+  if(part==1 && h.active && h.id!=t.objId)h=PassByTrack();
+  if(p.consumed){
+    if(counter==p.counter){ // replay, including a changed payload with the same counter
+      h=PassByTrack();
+      return;
+    }
+    if(counter!=((p.counter+1)&15))h=PassByTrack();
+    p=PassByPair();
+  }
+  if(p.mask && (p.counter!=counter || (p.mask&part) ||
+                now-p.firstPartMs>PAIR_WINDOW_MS)){
+    discardPair(slot);
+    return;
+  }
+  if(!p.mask){p.firstPartMs=now;p.counter=counter;}
+  p.mask|=part;
+  // Consume before twai_receive can overwrite either half of this slot.
+  if(p.mask==3)consumePassByPair(slot,now);
+}
+
+bool passByInputsOk(unsigned long now){
+  return radarPowerOn && displayHeartbeatSeen &&
+    now-lastDisplayHeartbeatMs<=DISPLAY_HEARTBEAT_TIMEOUT_MS &&
+    laneYawValid && now-passByYawSampleMs<=PASSBY_LINK_MS && uiSequence-yawEcho<=3 &&
+    isfinite(laneYawDps) && fabsf(laneYawDps)<=1.5f &&
+    isfinite(passByYawDps) && fabsf(passByYawDps)<=1.5f &&
+    gpsHasFix() && gpsSpeedValid && gpsSpeedKmh>=30.0f &&
+    now-lastGpsValidSpeedMs<=GPS_SPEED_TIMEOUT_MS;
 }
 
 void updatePassByTracks(){
   const unsigned long now=millis();
-  const bool speedOk=gpsHasFix() && gpsSpeedValid && gpsSpeedKmh>=30.0f;
-  const bool yawFresh=(now-laneYawRxMs<=LANE_YAW_TIMEOUT_MS) && isfinite(laneYawDps);
-  // With a strong ongoing turn, extrapolation from current yaw is too uncertain.
-  const bool yawOk=yawFresh && fabsf(laneYawDps)<=1.5f;
+  if(!passByInputsOk(now)){resetPassByTracks();return;}
   for(uint8_t i=0;i<40;i++){
+    PassByPair &p=pairs[i];
+    PassByTrack &h=passByTracks[i];
+    if((h.active && now-h.lastMs>PASSBY_MAX_GAP_MS) ||
+       (p.mask && !p.consumed && now-p.firstPartMs>PAIR_WINDOW_MS)){
+      discardPair(i);
+    }
+  }
+}
+
+// now is the second part's decode time, not the end of the receive loop.
+// Legacy twai_message_t has no bus timestamp. Never infer spacing from counters.
+void consumePassByPair(uint8_t i,unsigned long now){
     const RadarTarget &t=targets[i];
-    if(!t.gotP1||!t.gotP2||!t.valid||!t.measured||t.objId==0xFF)continue;
-    if(now-t.lastMs>TARGET_TIMEOUT_MS)continue;
-    if(!isfinite(t.x)||!isfinite(t.y)||!isfinite(t.vx)||!isfinite(t.vy))continue;
-    PassByTrack &h=passByTracks[t.objId];
-    if(h.active && h.observationMs==t.lastMs)continue;
-    const bool continuous=h.active && now-h.lastMs<=PASSBY_MAX_GAP_MS &&
+    PassByPair &p=pairs[i];
+    PassByTrack &h=passByTracks[i];
+    if(!passByInputsOk(now) || !t.valid || !t.measured || t.objId==0xFF ||
+       !isfinite(t.x)||!isfinite(t.y)||!isfinite(t.vx)||!isfinite(t.vy)){
+      discardPair(i);
+      return;
+    }
+    p.consumed=true;
+    const bool continuous=h.active && now-h.lastMs<=PASSBY_MAX_GAP_MS && h.id==t.objId &&
       hypotf(t.x-h.x,t.y-h.y)<=8.0f && h.motion==t.motion;
-    if(!continuous){h=PassByTrack();h.active=true;h.firstMs=now;}
-    h.observationMs=t.lastMs;h.lastMs=now;h.x=t.x;h.y=t.y;h.motion=t.motion;
+    if(!continuous){h=PassByTrack();h.active=true;h.id=t.objId;h.firstMs=now;}
+    h.lastMs=now;h.x=t.x;h.y=t.y;h.motion=t.motion;
     if(h.samples<255)h.samples++;
     bool clear=false;
-    if(speedOk && yawOk && (t.type==1||t.type==2) && t.exstProb>=90.0f &&
+    if((t.type==1||t.type==2) && t.exstProb>=90.0f &&
        t.x>=25.0f && t.x<=160.0f && t.vx<=-12.0f &&
        gpsSpeedKmh+t.vx*3.6f<=-20.0f && fabsf(t.vy)>=0.6f){
       const float crossingT=-t.x/t.vx;
       if(crossingT>=0.5f && crossingT<=6.0f){
         // Target's extrapolated lateral position when it reaches our x=0.
         // Include a conservative approximation of our own yaw displacement.
-        const float yawRad=laneYawDps*0.01745329252f;
+        const float yawRad=passByYawDps*0.01745329252f;
         const float egoShift=0.5f*(gpsSpeedKmh/3.6f)*yawRad*crossingT*crossingT;
         const float predictedY=t.y+t.vy*crossingT-LANE_YAW_TO_RADAR_Y_SIGN*egoShift;
         const float relativeY=t.y-laneCenterY(t.x);
@@ -522,14 +607,22 @@ void updatePassByTracks(){
     h.safe=clear && h.samples>=PASSBY_MIN_SAMPLES &&
       h.consistent>=PASSBY_MIN_CONSISTENT &&
       now-h.firstMs>=PASSBY_MIN_TRACK_MS;
-  }
 }
 
+// Keep suppression off until validated on recorded radar data.
+const bool PASSBY_SUPPRESSION_ENABLED=false;
+
 bool isConfidentPassBy(const RadarTarget &t){
-  if(t.objId==0xFF)return false;
-  const PassByTrack &h=passByTracks[t.objId];
-  return h.active && h.safe && millis()-h.lastMs<=PASSBY_MAX_GAP_MS &&
-         millis()-t.lastMs<=TARGET_TIMEOUT_MS;
+  if(!PASSBY_SUPPRESSION_ENABLED)return false;
+  const unsigned long now=millis();
+  if(!passByInputsOk(now) || !t.valid || !t.measured)return false;
+  for(uint8_t i=0;i<40;i++){
+    if(&targets[i]!=&t)continue;
+    const PassByTrack &h=passByTracks[i];
+    return pairs[i].consumed && h.active && h.id==t.objId && h.safe &&
+           now-h.lastMs<=PASSBY_MAX_GAP_MS && now-pairs[i].firstPartMs<=PASSBY_MAX_GAP_MS;
+  }
+  return false;
 }
 
 bool isFrontTarget(const RadarTarget &t){
@@ -738,9 +831,16 @@ void loadLaneSettings(){
   }
   if(WARN2_TTC_SEC>=WARN1_TTC_SEC){WARN1_TTC_SEC=6.0f;WARN2_TTC_SEC=3.0f;}
 }
+void invalidateYaw(){
+  laneYawValid=false;
+  resetPassByTracks();
+}
+
 void processDisplayCommands(){
-  static uint8_t state=0,cmd=0,yawBuf[6],yawPos=0,settingBuf[7],settingPos=0;
+  static uint8_t state=0,cmd=0,yawBuf[17]={CMD_LANE_YAW},yawPos=0,settingBuf[7],settingPos=0;
   static unsigned long lastByteMs=0;
+  if(!passByInputsOk(millis()))resetPassByTracks();
+  if(state==3 && millis()-lastByteMs>100){invalidateYaw();state=0;}
   while(DisplaySerial.available()){
     const uint8_t b=DisplaySerial.read();
     const unsigned long now=millis();
@@ -750,7 +850,7 @@ void processDisplayCommands(){
     else if(state==1){state=(b==CMD_MAGIC2)?2:(b==CMD_MAGIC1?1:0);}
     else if(state==2){
       cmd=b;
-      if(cmd==CMD_LANE_YAW){yawPos=0;state=3;}
+      if(cmd==CMD_LANE_YAW){yawPos=1;state=3;}
       else if(cmd==CMD_SETTINGS_SET){settingPos=0;state=4;}
       else if(cmd==CMD_SETTINGS_GET){state=0;for(uint8_t k=1;k<=9;k++)sendSettingReply(k);}
       else if(cmd==CMD_SETTINGS_RESET){state=0;resetLaneSettings();for(uint8_t k=1;k<=9;k++)sendSettingReply(k);}
@@ -765,17 +865,19 @@ void processDisplayCommands(){
       }
     }else if(state==3){
       yawBuf[yawPos++]=b;
-      if(yawPos==6){
-        uint8_t payload[5]={CMD_LANE_YAW,yawBuf[0],yawBuf[1],yawBuf[2],yawBuf[3]};
-        const uint16_t crc=laneYawCrc16(payload,sizeof(payload));
-        const uint16_t received=(uint16_t)yawBuf[4]|((uint16_t)yawBuf[5]<<8);
-        if(crc==received){
-          float value;
-          memcpy(&value,yawBuf,sizeof(value));
-          if(isfinite(value) && fabsf(value)<=45.0f){
-            laneYawDps=value;laneYawRxMs=now;
-          }
-        }
+      if(yawPos==sizeof(yawBuf)){
+        float value,current;
+        uint32_t echo;
+        memcpy(&value,yawBuf+2,sizeof(value));
+        memcpy(&echo,yawBuf+6,sizeof(echo));
+        memcpy(&current,yawBuf+10,sizeof(current));
+        const uint16_t received=yawBuf[15]|((uint16_t)yawBuf[16]<<8);
+        if(laneYawCrc16(yawBuf,15)==received && yawBuf[1]==1 && yawBuf[14]<=50 &&
+           isfinite(value) && fabsf(value)<=45.0f && isfinite(current) && uiSequence-echo<=3){
+          laneYawDps=value;laneYawRxMs=now;yawEcho=echo;laneYawValid=true;
+          passByYawDps=current;passByYawSampleMs=now-yawBuf[14];
+          if(!passByInputsOk(now))resetPassByTracks();
+        }else invalidateYaw();
         state=0;
       }
     }else if(state==4){
@@ -827,7 +929,7 @@ bool findDiagnosticTarget(RadarTarget &best,uint8_t &count){
 }
 
 void sendUiFrame(){
-  static unsigned long last=0;static uint32_t seq=0;
+  static unsigned long last=0;
   if(millis()-last<33)return;last=millis();
 
   RadarTarget mainT;bool hasMain=radarPowerOn&&radarSeen&&getBestFrontTarget(mainT);
@@ -835,7 +937,7 @@ void sendUiFrame(){
   updateWarnings(hasMain,mainT);
 
   UiFrame f={};f.magic=FRAME_MAGIC;f.version=PROTOCOL_VERSION;f.size=sizeof(UiFrame);
-  f.sequence=++seq;f.radarPower=radarPowerOn;f.radarSeen=radarSeen;f.radarWorking=radarWorking;
+  f.sequence=++uiSequence;f.radarPower=radarPowerOn;f.radarSeen=radarSeen;f.radarWorking=radarWorking;
   f.radarBlocked=radarBlocked;f.radarMisalign=radarMisalign;f.gpsState=getGpsState();
   f.secondaryCount=n;f.gpsSpeed=gpsSpeedValid?gpsSpeedKmh:0;
   f.reserved=heaterStatus; // protocol v1 reserved byte: 0 OFF, 1 ON, 2 UNKNOWN
