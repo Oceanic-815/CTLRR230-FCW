@@ -193,6 +193,8 @@ struct RadarTarget {
   uint8_t objId=0xFF, type=0, motion=0;
   float x=0, y=0, vx=0, vy=0, exstProb=0;
   unsigned long lastMs=0;
+  unsigned long partMs[2]={};
+  uint8_t partCounter[2]={};
 };
 RadarTarget targets[40];
 
@@ -274,7 +276,14 @@ unsigned long lastDisplayHeartbeatMs=0;
 bool displayHeartbeatSeen=false;
 
 enum GpsState : uint8_t { GPS_OFF=0, GPS_NO_FIX=1, GPS_FIX=2 };
-enum Risk : uint8_t { RISK_GREEN=0, RISK_YELLOW=1, RISK_RED=2 };
+enum Risk : uint8_t { RISK_GREEN=0, RISK_YELLOW=1, RISK_RED=2, RISK_OUTLINE=3 };
+
+const uint8_t SETTING_SENSITIVITY=10, LAST_SETTING=SETTING_SENSITIVITY;
+enum Sensitivity : uint8_t { SENS_NORMAL=0, SENS_HIGH=1, SENS_LOW=2 };
+Sensitivity sensitivity=SENS_NORMAL;
+const float MAX_CAN_X_M=16383.0f*0.015625f;
+const float HIGH_YELLOW_SEC=8.0f, HIGH_RED_SEC=4.0f;
+// The display owns the city scale and outline. Wire risk remains 0..2.
 
 struct __attribute__((packed)) UiTarget {
   uint8_t valid;
@@ -510,7 +519,10 @@ void resetPassByTracks(){
 }
 
 void observePart(uint8_t slot,uint8_t part,uint8_t counter){
-  const RadarTarget &t=targets[slot];
+  RadarTarget &t=targets[slot];
+  // Retain raw freshness independently of pass-by eligibility and mode.
+  t.partMs[part-1]=t.lastMs;
+  t.partCounter[part-1]=counter;
   PassByPair &p=pairs[slot];
   PassByTrack &h=passByTracks[slot];
   const unsigned long now=t.lastMs;
@@ -696,7 +708,8 @@ bool isSecondaryTrafficTarget(const RadarTarget &t){
   if(!gpsHasFix()||!gpsSpeedValid)return false;
   if(!t.gotP1||!t.gotP2||!t.valid||!t.measured)return false;
   if(millis()-t.lastMs>TARGET_TIMEOUT_MS)return false;
-  if(t.x<SECONDARY_MIN_DIST_M||t.x>SECONDARY_MAX_DIST_M||t.exstProb<SECONDARY_MIN_EXIST_PROB)return false;
+  const float displayLimit=sensitivity==SENS_NORMAL ? SECONDARY_MAX_DIST_M : MAX_CAN_X_M;
+  if(t.x<SECONDARY_MIN_DIST_M||t.x>displayLimit||t.exstProb<SECONDARY_MIN_EXIST_PROB)return false;
   // v12.1: also keep other in-lane vehicles visible as secondary outlines.
   // The selected main target is excluded by collectSecondary() below.
   if(!(t.type==1||t.type==2))return false;
@@ -719,11 +732,14 @@ uint8_t collectSecondary(const RadarTarget *mainT, RadarTarget out[]){
 }
 
 bool calcTtc(const RadarTarget &t,float &ttc){
-  ttc=-1;
-  if(!gpsHasFix()||!gpsSpeedValid)return false;
+  ttc=-1.0f;
+  if(!gpsHasFix()||!gpsSpeedValid||!isfinite(gpsSpeedKmh))return false;
   if(gpsSpeedKmh<TTC_MIN_GPS_SPEED_KMH||gpsSpeedKmh>=TTC_MAX_GPS_SPEED_KMH)return false;
   float closing=-t.vx;if(closing<=TTC_MIN_CLOSING_SPEED_MS||t.x<=0)return false;
-  ttc=t.x/closing;return isfinite(ttc)&&ttc>0;
+  const float seconds=t.x/closing;
+  if(!isfinite(seconds)||seconds<=0)return false;
+  ttc=seconds;
+  return true;
 }
 uint8_t riskFor(const RadarTarget &t,bool tv,float ttc){
   if(tv){if(ttc<3)return RISK_RED;if(ttc<6)return RISK_YELLOW;return RISK_GREEN;}
@@ -763,9 +779,14 @@ float settingValue(uint8_t key){
     case 7:return WARN2_TTC_SEC;
     case 8:return WARNING_ONCOMING_ANGLE_DEG;
     case 9:return WARNING_OTHER_ANGLE_DEG;
+    case SETTING_SENSITIVITY:return (float)sensitivity;
     default:return NAN;
   }
 }
+bool validSensitivity(float value){
+  return value==(float)SENS_NORMAL || value==(float)SENS_HIGH || value==(float)SENS_LOW;
+}
+
 bool applySetting(uint8_t key,float value){
   if(!isfinite(value))return false;
   switch(key){
@@ -778,6 +799,11 @@ bool applySetting(uint8_t key,float value){
     case 7: if(value<1.0f||value>6.0f||value>=WARN1_TTC_SEC)return false;WARN2_TTC_SEC=value;break;
     case 8: if(value<0.1f||value>3.0f)return false;WARNING_ONCOMING_ANGLE_DEG=value;break;
     case 9: if(value<0.1f||value>3.0f)return false;WARNING_OTHER_ANGLE_DEG=value;break;
+    case SETTING_SENSITIVITY:
+      if(!validSensitivity(value))return false;
+      if(laneSettingsPrefs.putFloat("s10",value)!=sizeof(float))return false;
+      sensitivity=(Sensitivity)(uint8_t)value;
+      return true;
     default:return false;
   }
   char keyName[8];snprintf(keyName,sizeof(keyName),"s%u",(unsigned)key);
@@ -795,7 +821,8 @@ void resetLaneSettings(){
   WARN2_TTC_SEC=3.0f;
   WARNING_ONCOMING_ANGLE_DEG=0.4f;
   WARNING_OTHER_ANGLE_DEG=1.0f;
-  for(uint8_t key=1;key<=9;key++){
+  sensitivity=SENS_NORMAL;
+  for(uint8_t key=1;key<=LAST_SETTING;key++){
     char name[8];snprintf(name,sizeof(name),"s%u",(unsigned)key);
     laneSettingsPrefs.putFloat(name,settingValue(key));
   }
@@ -811,7 +838,8 @@ void sendSettingReply(uint8_t key){
 }
 void loadLaneSettings(){
   laneSettingsPrefs.begin("lane-v12",false);
-  for(uint8_t key=1;key<=9;key++){
+  sensitivity=SENS_NORMAL;
+  for(uint8_t key=1;key<=LAST_SETTING;key++){
     char name[8];snprintf(name,sizeof(name),"s%u",(unsigned)key);
     if(laneSettingsPrefs.isKey(name)){
       float value=laneSettingsPrefs.getFloat(name,NAN);
@@ -826,6 +854,9 @@ void loadLaneSettings(){
         case 7:if(value>=1.0f&&value<=6.0f)WARN2_TTC_SEC=value;break;
         case 8:if(value>=0.1f&&value<=3.0f)WARNING_ONCOMING_ANGLE_DEG=value;break;
         case 9:if(value>=0.1f&&value<=3.0f)WARNING_OTHER_ANGLE_DEG=value;break;
+        case SETTING_SENSITIVITY:
+          if(validSensitivity(value))sensitivity=(Sensitivity)(uint8_t)value;
+          break;
       }
     }
   }
@@ -852,8 +883,8 @@ void processDisplayCommands(){
       cmd=b;
       if(cmd==CMD_LANE_YAW){yawPos=1;state=3;}
       else if(cmd==CMD_SETTINGS_SET){settingPos=0;state=4;}
-      else if(cmd==CMD_SETTINGS_GET){state=0;for(uint8_t k=1;k<=9;k++)sendSettingReply(k);}
-      else if(cmd==CMD_SETTINGS_RESET){state=0;resetLaneSettings();for(uint8_t k=1;k<=9;k++)sendSettingReply(k);}
+      else if(cmd==CMD_SETTINGS_GET){state=0;for(uint8_t k=1;k<=LAST_SETTING;k++)sendSettingReply(k);}
+      else if(cmd==CMD_SETTINGS_RESET){state=0;resetLaneSettings();for(uint8_t k=1;k<=LAST_SETTING;k++)sendSettingReply(k);}
       else{
         state=0;
         if(cmd==1)setRadarPower(!radarPowerOn);
@@ -896,7 +927,7 @@ void processDisplayCommands(){
   }
 }
 
-void updateWarnings(bool hasMain,const RadarTarget &m){
+uint8_t updateWarnings(bool hasMain,const RadarTarget &m){
   bool w1=false,w2=false;
   if(hasMain&&radarPowerOn&&inWarningSector(m)){
     float ttc;bool tv=calcTtc(m,ttc);
@@ -905,6 +936,42 @@ void updateWarnings(bool hasMain,const RadarTarget &m){
   }
   digitalWrite(AUDIO_WARN1_PIN,((w1 && warning1Enabled)==AUDIO_ACTIVE_HIGH)?HIGH:LOW);
   digitalWrite(AUDIO_WARN2_PIN,((w2 && warning2Enabled)==AUDIO_ACTIVE_HIGH)?HIGH:LOW);
+  return w2 ? RISK_RED : (w1 ? RISK_YELLOW : RISK_GREEN);
+}
+
+// Extra city TTC is visual only. Never feed it into the audio path.
+bool cityTtc(const RadarTarget &t,float &ttc){
+  ttc=-1.0f;
+  const unsigned long now=millis();
+  const unsigned long a=now-t.partMs[0], b=now-t.partMs[1];
+  if(!gpsHasFix() || !gpsSpeedValid || !(gpsSpeedKmh>=0 && gpsSpeedKmh<TTC_MIN_GPS_SPEED_KMH) ||
+     !gps.speed.isValid() || gps.speed.age()>=GPS_SPEED_TIMEOUT_MS ||
+     !gps.location.isValid() || gps.location.age()>=GPS_DATA_TIMEOUT_MS ||
+     !t.valid || !t.measured || !t.gotP1 || !t.gotP2 ||
+     a>TARGET_TIMEOUT_MS || b>TARGET_TIMEOUT_MS || (a>b?a-b:b-a)>PAIR_WINDOW_MS ||
+     t.partCounter[0]!=t.partCounter[1] || !isfinite(t.vx) ||
+     -t.vx<=TTC_MIN_CLOSING_SPEED_MS || t.x<=0)return false;
+  const float seconds=t.x/(-t.vx);
+  if(!isfinite(seconds)||seconds<=0)return false;
+  ttc=seconds;
+  return true;
+}
+
+uint8_t visualRisk(const RadarTarget &t,uint8_t warning,float &ttc){
+  bool tv=calcTtc(t,ttc);
+  uint8_t risk=riskFor(t,tv,ttc);
+  if(sensitivity!=SENS_LOW){
+    if(sensitivity==SENS_HIGH && tv){
+      if(ttc<HIGH_RED_SEC)return RISK_RED;
+      if(ttc<HIGH_YELLOW_SEC)return RISK_YELLOW;
+    }
+    return risk;
+  }
+  if(!tv && cityTtc(t,ttc)){
+    const uint8_t city=riskFor(t,true,ttc);
+    if(city>risk)risk=city;
+  }
+  return warning>risk ? warning : risk;
 }
 
 // Closest valid raw radar object within +/-2 degrees of physical radar axis.
@@ -934,7 +1001,7 @@ void sendUiFrame(){
 
   RadarTarget mainT;bool hasMain=radarPowerOn&&radarSeen&&getBestFrontTarget(mainT);
   RadarTarget sec[MAX_SECONDARY_TARGETS];uint8_t n=collectSecondary(hasMain?&mainT:nullptr,sec);
-  updateWarnings(hasMain,mainT);
+  const uint8_t warning=updateWarnings(hasMain,mainT);
 
   UiFrame f={};f.magic=FRAME_MAGIC;f.version=PROTOCOL_VERSION;f.size=sizeof(UiFrame);
   f.sequence=++uiSequence;f.radarPower=radarPowerOn;f.radarSeen=radarSeen;f.radarWorking=radarWorking;
@@ -948,9 +1015,12 @@ void sendUiFrame(){
   }else{f.diagValid=0;f.diagCount=0;}
 
 
+  f.mainTarget.ttc=-1.0f;
+  for(uint8_t i=0;i<MAX_SECONDARY_TARGETS;i++)f.secondary[i].ttc=-1.0f;
   if(hasMain){
-    float ttc;bool tv=calcTtc(mainT,ttc);
-    f.mainTarget={1,mainT.objId,mainT.type,riskFor(mainT,tv,ttc),mainT.x,mainT.y,mainT.vx,tv?ttc:-1.0f};
+    float ttc=-1.0f;
+    const uint8_t risk=visualRisk(mainT,warning,ttc);
+    f.mainTarget={1,mainT.objId,mainT.type,risk,mainT.x,mainT.y,mainT.vx,ttc};
   }
   for(uint8_t i=0;i<n;i++) f.secondary[i]={1,sec[i].objId,sec[i].type,0,sec[i].x,sec[i].y,sec[i].vx,-1.0f};
 

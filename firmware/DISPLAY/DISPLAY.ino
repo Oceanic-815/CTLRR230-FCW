@@ -77,7 +77,7 @@ bool doorRawLast=false;
 bool lastDrawnDoorOpen=false;
 unsigned long doorRawChangedMs=0;
 
-enum Risk : uint8_t { RISK_GREEN=0, RISK_YELLOW=1, RISK_RED=2 };
+enum Risk : uint8_t { RISK_GREEN=0, RISK_YELLOW=1, RISK_RED=2, RISK_OUTLINE=3 };
 
 struct __attribute__((packed)) UiTarget {
   uint8_t valid,id,type,risk;
@@ -385,7 +385,50 @@ void updateImu(){
 }
 
 
+const float CITY_LIMIT_M=100.0f, CITY_COLOR_M=70.0f, CITY_RELEASE_M=71.0f;
+const unsigned long CITY_RETURN_MS=1500;
+bool modeConfirmed=false,cityMode=false,needModeSync=false;
+uint8_t cityNearId=0xFF;
+bool cityHold=false,cityBaseHorizon=true,wasCity=false;
+unsigned long lastCityDangerMs=0;
+
+void invalidateMode(){
+  modeConfirmed=false;
+  cityMode=false;
+  needModeSync=true;
+  cityNearId=0xFF;
+  cityHold=false;
+  wasCity=false;
+}
+
+bool cityFresh(){
+  return cityMode && linkOk && millis()-lastFrameMs<350 && ui.radarPower && ui.radarSeen;
+}
+
+bool cityDanger(){
+  const UiTarget &t=ui.mainTarget;
+  return cityFresh() && !ui.radarBlocked && t.valid && isfinite(t.x) && t.x>0 &&
+         (t.risk==RISK_YELLOW || t.risk==RISK_RED);
+}
+
 void updateAttitudeMode(){
+  if(cityMode && linkOk){
+    const UiTarget &t=ui.mainTarget;
+    if(!cityFresh() || !t.valid || t.id!=cityNearId || t.x>=CITY_RELEASE_M)cityNearId=0xFF;
+    if(cityFresh() && t.valid && t.x<=CITY_COLOR_M)cityNearId=t.id;
+    if(!wasCity)cityBaseHorizon=attitudeMode;
+    wasCity=true;
+    if(ui.gpsState==2 && isfinite(ui.gpsSpeed)){
+      if(ui.gpsSpeed<=2.0f)cityBaseHorizon=true;
+      else if(ui.gpsSpeed>=5.0f)cityBaseHorizon=false;
+    }
+    if(!cityFresh() || ui.radarBlocked)cityHold=false;
+    else if(cityDanger()){cityHold=true;lastCityDangerMs=millis();}
+    else if(millis()-lastCityDangerMs>=CITY_RETURN_MS)cityHold=false;
+    attitudeMode=cityBaseHorizon && !cityHold;
+    return;
+  }
+  wasCity=false;cityHold=false;cityNearId=0xFF;
   if(!linkOk){
     attitudeMode=true;
     return;
@@ -916,15 +959,18 @@ bool readFrame(){
       UiFrame f;memcpy(&f,buf,sizeof(f));pos=0;
       if(f.magic==FRAME_MAGIC&&f.version==PROTOCOL_VERSION&&f.size==sizeof(UiFrame)&&
          f.crc==crc16((uint8_t*)&f,sizeof(f)-2)){
+        if(!linkOk || millis()-lastFrameMs>=350 || f.sequence<=ui.sequence)invalidateMode();
         ui=f;lastFrameMs=millis();linkOk=true;got=true;
       }
     }
   }
+  if(linkOk && millis()-lastFrameMs>=350 && modeConfirmed)invalidateMode();
   if(millis()-lastFrameMs>1000)linkOk=false;
   return got;
 }
 
 uint16_t riskColor(uint8_t r){
+  if(r==RISK_OUTLINE)return RGB565_WHITE;
   if(r==RISK_RED)return RGB565_RED;
   if(r==RISK_YELLOW)return RGB565_YELLOW;
   return RGB565_GREEN;
@@ -1019,20 +1065,41 @@ static inline uint16_t spriteBlend565(uint16_t bg,uint16_t fg,uint8_t alpha){
   uint32_t b=((bg&31)*(255-alpha)+(fg&31)*alpha+127)/255;
   return (r<<11)|(g<<5)|b;
 }
-static void radarVehicleSprite(int cx,int cy,int scale,bool truck,bool primary,
+// The same perspective parameter drives depth, lateral offset and city sprite size.
+float cityDepth(float x){
+  return 1.0f-(constrain(x,10.0f,CITY_LIMIT_M)-10.0f)/(CITY_LIMIT_M-10.0f);
+}
+
+float spriteScale(float x){
+  return cityMode ? 2.0f+4.0f*cityDepth(x) : iconScale(x)*2.0f;
+}
+
+void fitCitySprite(int &cx,int &cy,int dw,int dh){
+  // Keep the entire bounding rectangle inside the circular glass and below the HUD.
+  const int halfH=(dh+1)/2;
+  cy=constrain(cy,78+halfH,464-halfH);
+  const int dy=abs(cy-233)+halfH;
+  const int span=(int)sqrtf(fmaxf(0.0f,231.0f*231.0f-dy*dy));
+  const int range=max(0,span-(dw+1)/2);
+  cx=constrain(cx,233-range,233+range);
+}
+
+static void radarVehicleSprite(int cx,int cy,float scale,bool truck,bool primary,
                                uint16_t outline,int stripY,int rows){
   const uint8_t *src=truck?radarSpriteTruck:radarSpriteCar;
   const int sw=truck?16:14,sh=truck?20:14;
-  // Original iconScale(distance) is preserved; icons grow as targets approach.
-  const int dw=sw*scale,dh=sh*scale;
+  // City mode resamples the same source bitmap at a continuous scale.
+  const int dw=(int)(sw*scale+0.5f),dh=(int)(sh*scale+0.5f);
+  if(cityMode)fitCitySprite(cx,cy,dw,dh);
   const int left=cx-dw/2,top=cy-dh/2;
   const uint16_t fill=primary?dim565(outline,5,13):0x3186;
-  const uint16_t lamps=primary?RGB565_RED:0x7800;
+  const bool neutral=cityMode && !primary;
+  const uint16_t lamps=neutral ? RGB565_WHITE : (primary?RGB565_RED:0x7800);
   for(int y=max(stripY,top);y<min(stripY+rows,top+dh);y++){
     if((unsigned)y>=466)continue;
-    int sy=(y-top)/scale;
+    int sy=(y-top)*sh/dh;
     for(int x=max(0,left);x<min(466,left+dw);x++){
-      int sx=(x-left)/scale;
+      int sx=(x-left)*sw/dw;
       int offset=(sy*sw+sx)*3;
       uint8_t kind=pgm_read_byte(src+offset);
       uint8_t strength=pgm_read_byte(src+offset+1);
@@ -1056,6 +1123,7 @@ static void radarVehicleSprite(int cx,int cy,int scale,bool truck,bool primary,
         }
         if(lastVisible)color=outline;
       }
+      if(neutral && color==fill)continue; // keep the road visible inside the contour
       // Anti-aliased edges blend into the already composed road background.
       uint16_t &pixel=radarStrip[(y-stripY)*466+x];
       pixel=spriteBlend565(pixel,color,alpha);
@@ -1096,16 +1164,16 @@ static bool displayClassIsTruck(const UiTarget &t){
 void radarTargetStrip(const UiTarget &t,bool main,int y0,int rows){
   if(!t.valid)return;
   int x,y;targetToScreen(t,x,y);
-  int scale=iconScale(t.x)*2; // v11.23: double visual size, unchanged distance thresholds
+  float scale=spriteScale(t.x);
   uint16_t outline=main?riskColor(t.risk):RGB565_WHITE;
   // Classification follows the existing radar target class.
   bool truck=displayClassIsTruck(t);
-  radarVehicleSprite(x,y,scale,truck,main,outline,y0,rows);
+  radarVehicleSprite(x,y,scale,truck,main && t.risk!=RISK_OUTLINE,outline,y0,rows);
 }
 
 void targetToScreen(const struct UiTarget &t,int &sx,int &sy){
   float d=constrain(t.x,10.0f,220.0f);
-  float p=1.0f-(d-10.0f)/210.0f; // near=1
+  float p=cityMode?cityDepth(t.x):1.0f-(d-10.0f)/210.0f; // near=1
   sy=120+(int)(p*265.0f);
   float perspective=0.35f+0.65f*p;
   sx=233+(int)(t.y*30.0f*perspective);
@@ -1113,6 +1181,7 @@ void targetToScreen(const struct UiTarget &t,int &sx,int &sy){
 }
 
 int iconScale(float d){
+  if(cityMode)return (int)(1.5f+2.0f*cityDepth(d));
   if(d<35)return 3;
   if(d<90)return 2;
   return 1;
@@ -1139,9 +1208,12 @@ void drawUnknown(int x,int y,int s,uint16_t body,bool filled,uint16_t outline){
   gfx->drawTriangle(x,y-r,x-r,y+r,x+r,y+r,outline);
 }
 void drawTarget(const struct UiTarget&t,bool main){
+  if(cityMode && !(t.x<=CITY_LIMIT_M))return;
+  if(cityMode && main && (t.id!=cityNearId || t.x>=CITY_RELEASE_M))main=false;
   int x,y;targetToScreen(t,x,y);int s=iconScale(t.x);
+  if(t.risk==RISK_OUTLINE)main=false;
   uint16_t c=main?riskColor(t.risk):RGB565_BLACK;
-  uint16_t o=main?RGB565_WHITE:RGB565_LIGHTGREY;
+  uint16_t o=(main || cityMode || t.risk==RISK_OUTLINE)?RGB565_WHITE:RGB565_LIGHTGREY;
   if(t.type==1)drawCar(x,y,s,c,main,o);
   else if(t.type==2)drawTruck(x,y,s,c,main,o);
   else drawUnknown(x,y,s,c,main,o);
@@ -1227,11 +1299,11 @@ void rememberHeaderState(){
 }
 
 void drawNumbers(){
-  if(!ui.mainTarget.valid)return;
+  if(!ui.mainTarget.valid || (cityMode && !(ui.mainTarget.x<=CITY_LIMIT_M)))return;
   char b[24];
   int dm=(int)(ui.mainTarget.x+0.5f);
   snprintf(b,sizeof(b),"%d m",dm);
-  printCentered(b,395,4,riskColor(ui.mainTarget.risk));
+  printCentered(b,395,4,cityMode && ui.mainTarget.id!=cityNearId?RGB565_WHITE:riskColor(ui.mainTarget.risk));
 
   if(ui.mainTarget.ttc>0){
     if(ui.mainTarget.ttc>99.9f)snprintf(b,sizeof(b),">99s");
@@ -2073,28 +2145,62 @@ void radarAAText(const char *str,int x,int y,int stripY,int rows,uint16_t color,
   }
 }
 
+bool displayTarget(const SmoothTarget &slot,const UiTarget &raw,bool main,UiTarget &out){
+  if(!slot.active)return false;
+  out=slot.value;
+  if(!cityMode)return modeConfirmed || (linkOk && millis()-lastFrameMs<350);
+  if(!cityFresh() || !raw.valid || raw.id!=out.id || !(raw.x>0 && raw.x<=CITY_LIMIT_M))return false;
+  // Do not wait for a distant smoothed position to cross the horizon.
+  if(out.x>CITY_LIMIT_M)out.x=raw.x;
+  out.risk=main && raw.id==cityNearId && raw.x<CITY_RELEASE_M ? raw.risk : RISK_OUTLINE;
+  out.ttc=raw.ttc;
+  return true;
+}
+
+void drawCityAlert(int y0,int rows,uint16_t color){
+  // HUD glyphs composited into the road strip, without an extra screen refresh.
+  for(int y=max(y0,82);y<min(y0+rows,104);y++)
+    for(int x=210;x<256;x++)radarPixel(x,y,y0,rows,RGB565_BLACK);
+  const char *label="FCW";
+  for(int i=0;i<3;i++)
+    for(int col=0;col<5;col++){
+      const uint8_t bits=HUD_FONT[hudGlyphIndex(label[i])][col];
+      for(int row=0;row<7;row++)if(bits&(1<<row))
+        for(int dy=0;dy<2;dy++)for(int dx=0;dx<2;dx++)
+          radarPixel(216+i*12+col*2+dx,86+row*2+dy,y0,rows,color);
+    }
+}
+
 void drawRadarPage(){
+  UiTarget primary={},others[MAX_SECONDARY_TARGETS]={};
+  const bool showMain=displayTarget(smoothMain,ui.mainTarget,true,primary);
+  bool showOther[MAX_SECONDARY_TARGETS]={};
+  for(int i=0;i<MAX_SECONDARY_TARGETS;i++)
+    showOther[i]=(!cityMode || i<ui.secondaryCount) &&
+                 displayTarget(smoothSecondary[i],ui.secondary[i],false,others[i]);
+  const bool alert=cityDanger() && (!showMain || primary.risk==RISK_OUTLINE || ui.mainTarget.x>CITY_COLOR_M);
   for(int sy=78;sy<466;sy+=RADAR_STRIP_H){
     int rows=min(RADAR_STRIP_H,466-sy);
     for(int i=0;i<466*rows;i++)radarStrip[i]=RGB565_BLACK;
     radarRoadStrip(sy,rows);
     for(int i=0;i<MAX_SECONDARY_TARGETS;i++)
-      if(smoothSecondary[i].active)
-        radarTargetStrip(smoothSecondary[i].value,false,sy,rows);
-    if(smoothMain.active)
-      radarTargetStrip(smoothMain.value,true,sy,rows);
+      if(showOther[i])
+        radarTargetStrip(others[i],false,sy,rows);
+    if(showMain)
+      radarTargetStrip(primary,true,sy,rows);
     // Render both numerical overlays into the SAME strip as the road and
     // targets, before DMA/transfer. No separate clear or transparent overdraw.
-    if(smoothMain.active){
+    if(showMain){
       char b[24];
-      snprintf(b,sizeof(b),"%d m",(int)(smoothMain.value.x+0.5f));
-      radarAAText(b,233,390,sy,rows,riskColor(smoothMain.value.risk),true,true);
-      if(smoothMain.value.ttc>0.0f){
-        if(smoothMain.value.ttc>99.9f)snprintf(b,sizeof(b),">99s");
-        else snprintf(b,sizeof(b),"%.1fs",smoothMain.value.ttc);
+      snprintf(b,sizeof(b),"%d m",(int)(primary.x+0.5f));
+      radarAAText(b,233,390,sy,rows,riskColor(primary.risk),true,true);
+      if(primary.ttc>0.0f){
+        if(primary.ttc>99.9f)snprintf(b,sizeof(b),">99s");
+        else snprintf(b,sizeof(b),"%.1fs",primary.ttc);
         radarAAText(b,32,198,sy,rows,RGB565_WHITE,false,false);
       }
     }
+    if(alert)drawCityAlert(sy,rows,riskColor(ui.mainTarget.risk));
     gfx->draw16bitRGBBitmap(0,sy,radarStrip,466,rows);
   }
 }
@@ -2107,15 +2213,20 @@ bool settingsResetConfirm=false,settingsResetPending=false;
 unsigned long settingsResetSentMs=0;
 unsigned long settingsSentMs=0,settingsMessageUntil=0;
 char settingsMessage[28]="";
-float settingsValues[10]={0,0.5f,1.5f,1,1,1,6,3,0.4f,1.0f};
-bool settingsSynced[10]={};
+const uint8_t SETTING_SENSITIVITY=10, LAST_SETTING=SETTING_SENSITIVITY;
+const uint8_t SENSITIVITY_PAGE=7, SETTINGS_PAGE_COUNT=8;
+const uint8_t sensitivityChoices[]={1,0,2}; // HIGH, NORMAL, LOW
+const int SENS_TOP=134, SENS_STEP=68, SENS_HEIGHT=58;
+float settingsValues[LAST_SETTING+1]={0,0.5f,1.5f,1,1,1,6,3,0.4f,1.0f,0};
+bool settingsSynced[LAST_SETTING+1]={};
+float pendingSensitivity=0;
 unsigned long settingsSyncStartedMs=0,settingsLastSyncRequestMs=0;
 const uint8_t CMD_SETTINGS_SET=0x50,CMD_SETTINGS_GET=0x51,CMD_SETTINGS_RESET=0x52;
 void requestSettings(){
   settingsSyncStartedMs=millis();
   settingsLastSyncRequestMs=millis();
   sendCmd(CMD_SETTINGS_GET);
-  for(uint8_t k=1;k<=9;k++)settingsSynced[k]=false;
+  for(uint8_t k=1;k<=LAST_SETTING;k++)settingsSynced[k]=false;
   settingsMenuDirty=true;
 }
 void sendSetting(uint8_t key,float value){
@@ -2124,6 +2235,7 @@ void sendSetting(uint8_t key,float value){
   memcpy(p+4,&value,4);
   const uint16_t crc=laneYawCrc16(p+2,6);
   p[8]=(uint8_t)crc;p[9]=(uint8_t)(crc>>8);
+  if(key==SETTING_SENSITIVITY)pendingSensitivity=value;
   settingsPendingKey=key;settingsAwaiting=true;settingsSentMs=millis();
   snprintf(settingsMessage,sizeof(settingsMessage),"WAIT WROOM...");
   Serial0.write(p,sizeof(p));
@@ -2134,12 +2246,18 @@ void settingReply(const uint8_t *packet){
   if(packet[0]!=0xD4 || packet[1]!=0x4D ||
      crc!=((uint16_t)packet[7]|((uint16_t)packet[8]<<8)))return;
   const uint8_t key=packet[2];
-  if(key<1||key>9)return;
+  if(key<1||key>LAST_SETTING)return;
   float value;memcpy(&value,packet+3,4);
   if(!isfinite(value))return;
+  if(key==SETTING_SENSITIVITY && value!=0 && value!=1 && value!=2)return;
+  if(key==SETTING_SENSITIVITY){
+    if(!linkOk || needModeSync || millis()-lastFrameMs>=350)return;
+    modeConfirmed=true;
+    cityMode=value==2;
+  }
   settingsValues[key]=value;settingsSynced[key]=true;
   if(settingsResetPending){
-    bool all=true;for(uint8_t k=1;k<=9;k++)all&=settingsSynced[k];
+    bool all=true;for(uint8_t k=1;k<=LAST_SETTING;k++)all&=settingsSynced[k];
     if(all){settingsResetPending=false;settingsResetConfirm=false;
       snprintf(settingsMessage,sizeof(settingsMessage),"RESET CONFIRMED");
       settingsMessageUntil=millis()+2400;
@@ -2147,7 +2265,8 @@ void settingReply(const uint8_t *packet){
   }
   if(settingsAwaiting && settingsPendingKey==key){
     settingsAwaiting=false;
-    snprintf(settingsMessage,sizeof(settingsMessage),"WROOM CONFIRMED");
+    const bool mismatch=key==SETTING_SENSITIVITY && value!=pendingSensitivity;
+    snprintf(settingsMessage,sizeof(settingsMessage),"%s",mismatch?"NOT APPLIED":"WROOM CONFIRMED");
     settingsMessageUntil=millis()+1800;
   }
   settingsMenuDirty=true;
@@ -4325,7 +4444,8 @@ void drawDiagnosticMeasurements(){
 void drawSettingsMenu(){
   gfx->fillScreen(RGB565_BLACK);
   menuCentered(54,"SETTINGS",RGB565(70,240,225),17);
-  static const char *pages[]={"MAIN TARGET","WARN SECTOR","CORRIDOR","SOUND","TTC","DIAGNOSTIC","DEFAULTS"};
+  static const char *pages[]={"MAIN TARGET","WARN SECTOR","CORRIDOR","SOUND","TTC","DIAGNOSTIC","DEFAULTS","SENSITIVITY"};
+  static_assert(sizeof(pages)/sizeof(pages[0])==SETTINGS_PAGE_COUNT,"settings pages");
   menuCentered(94,pages[settingsPage],RGB565(145,185,215),15);
   if(settingsPage==0){
     menuRow(1,139,"ONCOMING");
@@ -4342,10 +4462,24 @@ void drawSettingsMenu(){
   }else if(settingsPage==4){
     menuRow(6,139,"TTC 1");
     menuRow(7,242,"TTC 2");
+  }else if(settingsPage==SENSITIVITY_PAGE){
+    static const char *labels[]={"HIGH","NORMAL","LOW"};
+    for(int i=0;i<3;i++){
+      const int y=SENS_TOP+i*SENS_STEP;
+      const bool selected=settingsSynced[SETTING_SENSITIVITY] &&
+                          settingsValues[SETTING_SENSITIVITY]==sensitivityChoices[i];
+      const uint16_t accent=RGB565(80,240,200);
+      menuGlyphBg=selected?RGB565(12,65,66):RGB565(13,26,36);
+      gfx->fillRoundRect(92,y,282,SENS_HEIGHT,12,menuGlyphBg);
+      gfx->drawRoundRect(92,y,282,SENS_HEIGHT,12,selected?accent:RGB565(44,75,91));
+      if(selected)gfx->fillCircle(120,y+29,6,accent);
+      menuCentered(y+17,labels[i],selected?accent:RGB565_WHITE,17);
+      menuGlyphBg=RGB565_BLACK;
+    }
   }else if(settingsPage==6){
     menuCentered(154,"RESTORE DEFAULTS",RGB565_WHITE,15);
     menuCentered(198,settingsResetPending?"WAIT WROOM":
-      (settingsResetConfirm?"TAP RESET AGAIN":"ALL 9 SETTINGS"),
+      (settingsResetConfirm?"TAP RESET AGAIN":"ALL 10 SETTINGS"),
       RGB565_YELLOW,13);
     drawMenuButtonBitmap(126,246,214,65,MENU_BUTTON_RESET);
     // Confirmation is shown above the button; RESET artwork remains unchanged.
@@ -4360,15 +4494,17 @@ void drawSettingsMenu(){
   drawMenuButtonBitmap(90,navY,92,44,MENU_BUTTON_PREV);
   drawMenuButtonBitmap(187,navY,92,44,MENU_BUTTON_EXIT);
   drawMenuButtonBitmap(284,navY,92,44,MENU_BUTTON_NEXT);
-  if(settingsAwaiting)menuCentered(342,"WAIT WROOM",RGB565_YELLOW,13);
+  if(settingsPage==SENSITIVITY_PAGE && !settingsSynced[SETTING_SENSITIVITY])
+    menuCentered(342,millis()-settingsSyncStartedMs>2500?"NO DATA":"WAIT WROOM",RGB565_YELLOW,13);
+  else if(settingsAwaiting)menuCentered(342,"WAIT WROOM",RGB565_YELLOW,13);
   else if(settingsMessageUntil>millis())menuCentered(342,settingsMessage,RGB565(80,240,200),12);
   settingsMenuDirty=false;
 }
 void settingsTap(int x,int y){
   if(y>=370 && y<=422){
-    if(x>=89&&x<186)settingsPage=(settingsPage+6)%7;
+    if(x>=89&&x<186)settingsPage=(settingsPage+SETTINGS_PAGE_COUNT-1)%SETTINGS_PAGE_COUNT;
     else if(x>=186&&x<280){settingsMenu=false;fullRedrawNeeded=true;return;}
-    else if(x>=280&&x<=380)settingsPage=(settingsPage+1)%7;
+    else if(x>=280&&x<=380)settingsPage=(settingsPage+1)%SETTINGS_PAGE_COUNT;
     settingsResetConfirm=false;
     settingsMenuDirty=true;return;
   }
@@ -4377,7 +4513,7 @@ void settingsTap(int x,int y){
       if(!settingsResetConfirm){settingsResetConfirm=true;settingsMenuDirty=true;}
       else{
         settingsResetPending=true;settingsResetSentMs=millis();
-        for(uint8_t k=1;k<=9;k++)settingsSynced[k]=false;
+        for(uint8_t k=1;k<=LAST_SETTING;k++)settingsSynced[k]=false;
         sendCmd(CMD_SETTINGS_RESET);
         settingsMenuDirty=true;
       }
@@ -4385,6 +4521,15 @@ void settingsTap(int x,int y){
     return;
   }
   if(settingsPage==5 || !linkOk || settingsAwaiting)return;
+  if(settingsPage==SENSITIVITY_PAGE){
+    if(!settingsSynced[SETTING_SENSITIVITY] || settingsResetPending || x<92 || x>=374)return;
+    for(int i=0;i<3;i++){
+      const int top=SENS_TOP+i*SENS_STEP;
+      if(y>=top && y<top+SENS_HEIGHT && settingsValues[SETTING_SENSITIVITY]!=sensitivityChoices[i])
+        sendSetting(SETTING_SENSITIVITY,sensitivityChoices[i]);
+    }
+    return;
+  }
   uint8_t key=0;float step=0.1f;
   if(y>=139&&y<225){
     switch(settingsPage){case 0:key=1;break;case 1:key=8;break;case 2:key=3;break;case 3:key=4;break;case 4:key=6;break;}
@@ -4407,6 +4552,12 @@ void settingsTap(int x,int y){
   sendSetting(key,value);
 }
 
+int selectedPage(){
+  if(doorOpen)return 2;
+  if(attitudeMode && !(linkOk && !ui.radarPower))return 0;
+  return linkOk && ui.radarPower ? 1 : 3;
+}
+
 void drawFrame(bool roadMoved){
   // Force a complete page redraw after leaving the fullscreen settings menu.
   static int lastPage=-1;
@@ -4425,8 +4576,8 @@ void drawFrame(bool roadMoved){
   // Fullscreen horizon writes pixels above the ordinary 78px body area.
   // On every page transition, clear the full panel and redraw the header.
   // This also covers radar/door/off transitions without stale sky pixels.
-  const bool horizonPage=attitudeMode && !doorOpen && !(linkOk && !ui.radarPower);
-  const int page=doorOpen ? 2 : horizonPage ? 0 : (linkOk && ui.radarPower ? 1 : 3);
+  const int page=selectedPage();
+  const bool horizonPage=page==0;
   const bool pageChanged=(page!=lastPage);
   if(pageChanged){
     gfx->fillScreen(RGB565_BLACK);
@@ -5271,8 +5422,23 @@ bool retryAttitudeCalibration(){
   return ok;
 }
 
+void syncSensitivity(){
+  if(needModeSync){
+    settingsSynced[SETTING_SENSITIVITY]=false;
+    if(linkOk && millis()-lastFrameMs<350){
+      needModeSync=false;
+      settingsAwaiting=false;
+      settingsResetPending=false;
+      requestSettings();
+    }
+  }else if(!modeConfirmed && linkOk && !settingsMenu && millis()-settingsLastSyncRequestMs>3000){
+    requestSettings();
+  }
+}
+
 void loop(){
   readFrame();
+  syncSensitivity();
   sendDisplayHeartbeat();
   updateTouch();
   // 5 Hz: update only the measurement rectangle, not the whole screen.
@@ -5286,7 +5452,7 @@ void loop(){
   }
   if(settingsMenu && millis()-settingsLastSyncRequestMs>3000){
     bool allSynced=true;
-    for(uint8_t k=1;k<=9;k++)if(!settingsSynced[k])allSynced=false;
+    for(uint8_t k=1;k<=LAST_SETTING;k++)if(!settingsSynced[k])allSynced=false;
     if(!allSynced && !settingsAwaiting && linkOk){
       // Repeat GET without clearing already received values.
       sendCmd(CMD_SETTINGS_GET);
@@ -5294,7 +5460,8 @@ void loop(){
       settingsMenuDirty=true;
     }
   }
-  if(settingsMenu && millis()-settingsSyncStartedMs>2500 && !settingsSynced[1]){
+  if(settingsMenu && millis()-settingsSyncStartedMs>2500 &&
+     !settingsSynced[settingsPage==SENSITIVITY_PAGE?SETTING_SENSITIVITY:1]){
     static bool noDataShown=false;
     if(!noDataShown){settingsMenuDirty=true;noDataShown=true;}
   }
@@ -5303,17 +5470,18 @@ void loop(){
   }
   if(settingsResetPending && millis()-settingsResetSentMs>2500){
     settingsResetPending=false;
+    invalidateMode();
     snprintf(settingsMessage,sizeof(settingsMessage),"RESET: NO ACK");
     settingsMessageUntil=millis()+2500;
     settingsMenuDirty=true;
     // No success claim: a lost response may still mean WROOM reset succeeded.
-    requestSettings();
   }
   if(settingsAwaiting && millis()-settingsSentMs>1200){
     settingsAwaiting=false;
+    if(settingsPendingKey==SETTING_SENSITIVITY)invalidateMode();
     snprintf(settingsMessage,sizeof(settingsMessage),"NO ACK - RETRY");
     settingsMessageUntil=millis()+2500;settingsMenuDirty=true;
-    sendCmd(CMD_SETTINGS_GET);
+    if(!needModeSync)sendCmd(CMD_SETTINGS_GET);
     settingsLastSyncRequestMs=millis();
   }
   if(calibrationRequested){
