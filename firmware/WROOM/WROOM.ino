@@ -1,3 +1,4 @@
+// v12.7 TARGET TRACKING
 /* MATCHED PAIR v12.3 INDEPENDENT_SECTORS | WROOM v12.3 + DISPLAY v12.3.
    Runtime settings stored in WROOM NVS; UART commands CRC16 with acknowledgements.
    Original UiFrame remains binary-compatible. Prototype; not a certified FCW.
@@ -60,6 +61,7 @@
 #include <TinyGPSPlus.h>
 #include <math.h>
 #include <string.h>
+
 
 // ---------------- Pins ----------------
 #define RADAR_CAN_TX 27
@@ -189,14 +191,16 @@ const float WARN1_DIST_M = 50.0f;
 const float WARN2_DIST_M = 20.0f;
 
 struct RadarTarget {
-  bool gotP1=false, gotP2=false, valid=false, measured=false;
+  bool gotP1=false, gotP2=false, valid=false, measured=false, newObject=false;
   uint8_t objId=0xFF, type=0, motion=0;
   float x=0, y=0, vx=0, vy=0, exstProb=0;
   unsigned long lastMs=0;
   unsigned long partMs[2]={};
   uint8_t partCounter[2]={};
+  uint8_t slot=255;
 };
 RadarTarget targets[40];
+struct CityTrace; // visible to Arduino-generated function prototypes
 
 bool canOk=false, radarSeen=false, statusSeen=false;
 bool radarWorking=false, radarBlocked=false;
@@ -221,6 +225,15 @@ unsigned long lastGpsByteMs=0, lastGpsValidSpeedMs=0, lastGpsFixMs=0;
 HardwareSerial DisplaySerial(1);
 const uint32_t DISPLAY_BAUD=921600;
 const uint16_t FRAME_MAGIC=0xA55A;
+// Separate low-rate reply after its matching UiFrame. No v1 fields repurposed.
+struct __attribute__((packed)) DriveInfo {
+  uint16_t magic;
+  uint8_t version,flags; // bit 0 fresh speed, 1 fresh COG, 2 session active
+  uint32_t sequence,tripDm;
+  uint16_t courseCdeg,crc;
+};
+static_assert(sizeof(DriveInfo)==16,"DriveInfo size");
+const uint16_t DRIVE_MAGIC=0x47D6;
 const uint8_t PROTOCOL_VERSION=1;
 const uint8_t CMD_MAGIC1=0xC3, CMD_MAGIC2=0x3C;
 bool radarPowerOn=true;
@@ -278,9 +291,20 @@ bool displayHeartbeatSeen=false;
 enum GpsState : uint8_t { GPS_OFF=0, GPS_NO_FIX=1, GPS_FIX=2 };
 enum Risk : uint8_t { RISK_GREEN=0, RISK_YELLOW=1, RISK_RED=2, RISK_OUTLINE=3 };
 
-const uint8_t SETTING_SENSITIVITY=10, LAST_SETTING=SETTING_SENSITIVITY;
+const uint8_t SETTING_SENSITIVITY=10, LAST_SETTING=16, SESSION_KEY=17;
 enum Sensitivity : uint8_t { SENS_NORMAL=0, SENS_HIGH=1, SENS_LOW=2 };
 Sensitivity sensitivity=SENS_NORMAL;
+// s11..s16 are preferences. A positive session grant exists in RAM only.
+enum Experiment : uint8_t { EXP_PASS=11, EXP_CITY, EXP_PED_ICON, EXP_PED_WARN, EXP_TRUCK, EXP_HOLD };
+bool preferences[6]={true,false,false,false,true,true};
+bool sessionActive=false;
+bool experimentOn(uint8_t key){
+  return sessionActive && key>=EXP_PASS && key<=EXP_HOLD && preferences[key-EXP_PASS];
+}
+bool cityEnabled(){return sensitivity==SENS_LOW && experimentOn(EXP_CITY);}
+void stopExperiments();
+void resetCity();
+void sendSettingReply(uint8_t key);
 const float MAX_CAN_X_M=16383.0f*0.015625f;
 const float HIGH_YELLOW_SEC=8.0f, HIGH_RED_SEC=4.0f;
 // The display owns the city scale and outline. Wire risk remains 0..2.
@@ -354,8 +378,25 @@ void setMotorolaUnsigned(uint8_t *d,int startBit,int length,uint32_t value) {
 }
 
 void resetPassByTracks();
+void loseTrack(uint8_t i);
+// Keep one unpublished half. targets[] holds only complete snapshots.
+struct CanSlot {
+  uint8_t data[8]={};
+  unsigned long since=0,last=0;
+  uint8_t half=0,counter=0,p1=0,p2=0,owner=255;
+  bool synced=false;
+  uint8_t trialP1=255,trialOffset=255,trialId=255,trialSpan=0;
+  unsigned long trialEnd=0;
+  uint8_t rejected=255;
+  unsigned long rejectedMs=0;
+};
+CanSlot assembly[40];
+
+void rejectHalf(uint8_t i);
+void forgetCity(uint8_t id);
 void clearRadarTargets() {
-  resetPassByTracks();
+  for(int i=0;i<255;i++)forgetCity(i);
+  for(uint8_t i=0;i<40;i++){loseTrack(i);rejectHalf(i);assembly[i]=CanSlot();}
   for(auto &t:targets) t=RadarTarget();
   stableTargetId=0xFF; stableTargetLastMs=0;
 }
@@ -424,9 +465,102 @@ void configureGps5Hz(){
   delay(150); GPSSerial.print(GPS_CMD_GGA_RMC_ONLY); GPSSerial.flush();
   delay(100); GPSSerial.print(GPS_CMD_5HZ); GPSSerial.flush();
 }
+// Trip odometer lives on WROOM only. Never persisted or reset by the menu.
+const unsigned long TRIP_GAP_MS=1250;
+struct TripMeter {
+  double meters=0,lat=0,lon=0;
+  float kmh=0;
+  unsigned long received=0;
+  uint32_t stamp=0;
+  uint16_t courseCdeg=0;
+  bool seen=false,good=false,courseGood=false;
+};
+TripMeter trip;
+void loseTripFix(){
+  trip.good=false;trip.courseGood=false;
+}
+void tripSample(uint32_t stamp,float kmh,double lat,double lon,int cog,unsigned long now){
+  if(!isfinite(kmh) || kmh<0 || kmh>270 || !isfinite(lat) || !isfinite(lon) ||
+     fabs(lat)>90 || fabs(lon)>180 || stamp>=86400000u){loseTripFix();return;}
+  if(trip.seen && stamp==trip.stamp)return; // same UTC epoch, even when replayed
+  if(trip.seen && now-trip.received<=TRIP_GAP_MS){
+    const uint32_t dt=stamp>=trip.stamp?stamp-trip.stamp:86400000u-trip.stamp+stamp;
+    // Keep the last accepted UTC as a watermark even across bad RMCs.
+    if(dt>43200000u){loseTripFix();return;}
+    if(trip.good && dt<=TRIP_GAP_MS){
+      const double sec=dt*0.001;
+      const double dy=(lat-trip.lat)*111195.0;
+      double dl=lon-trip.lon;
+      if(dl>180)dl-=360;
+      if(dl< -180)dl+=360;
+      const double dx=dl*(111195.0*cos(trip.lat*0.017453292519943295));
+      const double limit=25.0+fmax(kmh,trip.kmh)*sec/3.6;
+      if(dx*dx+dy*dy>limit*limit || fabs(kmh-trip.kmh)>3.0+43.2*sec){
+        loseTripFix();return;
+      }
+      const double a=trip.kmh<1.5f?0:trip.kmh;
+      const double b=kmh<1.5f?0:kmh;
+      trip.meters+=(a+b)*sec/7.2;
+    }
+  }
+  trip.seen=trip.good=true;trip.received=now;trip.stamp=stamp;
+  trip.kmh=kmh;trip.lat=lat;trip.lon=lon;
+  trip.courseGood=cog>=0 && cog<=36000;
+  trip.courseCdeg=trip.courseGood?(uint16_t)(cog%36000):0;
+}
+
+// TinyGPS++ can re-commit an earlier field on an empty RMC term. Check
+// presence on this same checksum-approved sentence before reading values.
+bool nmeaNumber(const char *s){
+  if(*s<'0' || *s>'9')return false;
+  bool dot=false;
+  for(;*s;s++){
+    if(*s=='.' && !dot && s[1])dot=true;
+    else if(*s<'0' || *s>'9')return false;
+  }
+  return true;
+}
+void acceptTripRmc(char *line){
+  if(strncmp(line,"$GPRMC,",7) && strncmp(line,"$GNRMC,",7))return;
+  char *f[9]={line};
+  int count=1;
+  for(char *p=line;*p;p++){
+    if(*p=='*'){*p=0;break;}
+    if(*p==','){
+      *p=0;
+      if(count==9)break;
+      f[count++]=p+1;
+    }
+  }
+  if(count!=9 || strcmp(f[2],"A") || !nmeaNumber(f[1]) || !nmeaNumber(f[3]) ||
+     !nmeaNumber(f[5]) || !nmeaNumber(f[7]) || !gps.speed.isValid() ||
+     !gps.location.isValid() || !gps.time.isValid() ||
+     (strcmp(f[4],"N") && strcmp(f[4],"S")) || (strcmp(f[6],"W") && strcmp(f[6],"E"))){
+    loseTripFix();return;
+  }
+  uint32_t utc=gps.time.value();
+  unsigned hh=utc/1000000,mm=(utc/10000)%100,ss=(utc/100)%100;
+  if(hh>=24 || mm>=60 || ss>=60 || strspn(f[1],"0123456789")!=6){
+    loseTripFix();return;
+  }
+  const int cog=nmeaNumber(f[8]) && gps.course.isValid()?(int)gps.course.value():-1;
+  tripSample(((hh*60+mm)*60+ss)*1000+(utc%100)*10,gps.speed.kmph(),
+             gps.location.lat(),gps.location.lng(),cog,millis());
+}
+void feedTripNmea(char c,bool checksumOk){
+  static char line[100];
+  static uint8_t n=0;
+  if(c=='$')n=0;
+  if(n<sizeof(line)-1 && c!='\r' && c!='\n')line[n++]=c;
+  if(c=='\r' || c=='\n'){
+    if(n && checksumOk && n<sizeof(line)-1){line[n]=0;acceptTripRmc(line);}
+    n=0;
+  }
+}
 void readGps(){
   while(GPSSerial.available()){
-    char c=GPSSerial.read();gpsDataSeen=true;lastGpsByteMs=millis();gps.encode(c);
+    char c=GPSSerial.read();gpsDataSeen=true;lastGpsByteMs=millis();
+    feedTripNmea(c,gps.encode(c));
   }
   if(gps.location.isValid()&&gps.location.age()<GPS_DATA_TIMEOUT_MS){gpsFixValid=true;lastGpsFixMs=millis();}
   else if(millis()-lastGpsFixMs>GPS_DATA_TIMEOUT_MS)gpsFixValid=false;
@@ -448,7 +582,11 @@ void sendVehicleInputs(){
   setMotorolaUnsigned(d,30,1,1);setMotorolaUnsigned(d,31,1,0);sendCanFrame(0x221,d,8);
 }
 
-// Only pass-by needs a coherent pair. Keep the existing raw FCW/diagnostic path.
+// Independent class evidence and pass-by, with the original raw FCW path.
+void expireClasses(unsigned long now);
+void rejectHalf(uint8_t i);
+void receiveHalf(uint8_t i,uint8_t part,uint8_t counter,const uint8_t *data);
+const unsigned long PAIR_WINDOW_MS=50;
 void observePart(uint8_t slot,uint8_t part,uint8_t counter);
 void discardPair(uint8_t slot);
 void consumePassByPair(uint8_t i,unsigned long now);
@@ -460,18 +598,21 @@ void readCan(){
     if(m.extd)continue;
     uint32_t id=m.identifier;
     if(m.rtr||m.data_length_code!=8){
-      if(id>=0x50&&id<=0x77)discardPair(id-0x50);
-      if(id>=0x20&&id<=0x47)discardPair(id-0x20);
+      if(id>=0x50&&id<=0x77)rejectHalf(id-0x50);
+      if(id>=0x20&&id<=0x47)rejectHalf(id-0x20);
       continue;
     }
-    if(id>=0x50&&id<=0x77){radarSeen=true;lastRadarFrameMs=millis();decodePart1(id,m.data);
-      observePart(id-0x50,1,getMotorolaUnsigned(m.data,51,4));
+    if(id>=0x50&&id<=0x77){
+      radarSeen=true;lastRadarFrameMs=millis();
+      receiveHalf(id-0x50,1,getMotorolaUnsigned(m.data,51,4),m.data);
     }
-    else if(id>=0x20&&id<=0x47){radarSeen=true;lastRadarFrameMs=millis();decodePart2(id,m.data);
-      observePart(id-0x20,2,getMotorolaUnsigned(m.data,51,4));
+    else if(id>=0x20&&id<=0x47){
+      radarSeen=true;lastRadarFrameMs=millis();
+      receiveHalf(id-0x20,2,getMotorolaUnsigned(m.data,51,4),m.data);
     }
     else if(id==0x80){radarSeen=true;lastRadarFrameMs=millis();decodeStatus(m.data);}
   }
+  expireClasses(millis());
   if(millis()-lastRadarFrameMs>RADAR_CAN_TIMEOUT_MS){
     if(radarSeen)clearRadarTargets();
     radarSeen=false;statusSeen=false;radarWorking=false;radarBlocked=false;radarMisalign=0;
@@ -502,7 +643,6 @@ struct PassByPair {
 };
 PassByPair pairs[40];
 PassByTrack passByTracks[40];
-const unsigned long PAIR_WINDOW_MS=50;
 const uint8_t PASSBY_MIN_SAMPLES=9;
 const uint8_t PASSBY_MIN_CONSISTENT=6;
 const unsigned long PASSBY_MIN_TRACK_MS=550;
@@ -514,6 +654,180 @@ void discardPair(uint8_t slot){
   passByTracks[slot]=PassByTrack();
 }
 
+// Experimental presentation only. Keep UiTarget.type unmodified.
+enum class VisualClass : uint8_t { Unknown, FourWheeler, LegacyTruck, PossibleWalker };
+struct ClassTrack {
+  float x=0,y=0,vx=0,vy=0;
+  unsigned long seen=0,start=0,firstPart=0,confirmedAt=0;
+  uint8_t id=255,last=255,mask=0,counter=0,count=0;
+  uint8_t candidate=0;
+  VisualClass confirmed=VisualClass::Unknown;
+};
+ClassTrack classes[40];
+const uint8_t CLASS_REQUIRED=3;
+const unsigned long CLASS_MIN_MS=80;
+const unsigned long CLASS_GAP_MS=TARGET_TIMEOUT_MS;
+
+void loseTrack(uint8_t i){
+  if(classes[i].id!=255 && classes[i].id==stableTargetId)stableTargetId=255;
+  classes[i]=ClassTrack();
+  discardPair(i);
+}
+
+void receiveHalf(uint8_t i,uint8_t part,uint8_t counter,const uint8_t *data){
+  CanSlot &s=assembly[i];
+  RadarTarget &t=targets[i];
+  const unsigned long now=millis();
+  if(s.synced && now-s.last>TARGET_TIMEOUT_MS){s.synced=false;s.half=0;}
+  if(s.trialP1!=255 && now-s.trialEnd>TARGET_TIMEOUT_MS)s.trialP1=255;
+  if(s.half && now-s.since>PAIR_WINDOW_MS)rejectHalf(i);
+  if(part==2 && s.rejected==counter && now-s.rejectedMs<=PAIR_WINDOW_MS)return;
+  const bool first=part==1;
+  const bool valid=!first || (data[0]!=255 && (data[2]&0x80));
+  const bool change=first && (data[0]!=s.owner || !(data[1]&0x80));
+  const uint8_t step=(counter-(first?s.p1:s.p2))&15;
+  // Do not reject a new owner based on the previous owner's counter.
+  // A late P2 might precede a counter restart. Keep it unpublished.
+  const bool newOwner=change && (data[0]!=s.owner || !t.newObject || step!=0);
+  if(s.synced && valid && step==0 && !newOwner){
+    discardPair(i);
+    return;
+  }
+  if(s.synced && step>8 && !newOwner && s.half &&
+     ((s.counter-(first?s.p2:s.p1))&15)<=8 &&
+     !(s.half==1 && (s.data[0]!=s.owner || !(s.data[1]&0x80))))return;
+  if(valid && s.half==part){
+    const uint8_t advance=(counter-s.counter)&15;
+    if(!advance && (!first || s.data[0]==data[0])){rejectHalf(i);return;}
+    if(advance>8 && !change && !(s.synced && step>0 && step<=8))return;
+    rejectHalf(i);
+  }
+  if(first && (!valid || change)){
+    // A brief invalid cycle must not re-arm the distance pulse.
+    if(cityEnabled() && valid && !(data[1]&0x80))forgetCity(data[0]);
+    if(t.objId==stableTargetId)stableTargetId=255;
+    t=RadarTarget();
+    loseTrack(i);
+    if(!valid){
+      s.half=0;s.owner=255;s.trialP1=255;s.rejected=counter;s.rejectedMs=now;
+      return;
+    }
+  }
+  // Do not reuse the tail of a rejected pair across the next cycle.
+  if(s.half && s.trialP1!=255 && s.since==s.trialEnd && now-s.since>=s.trialSpan)
+    s.half=0;
+  if(!s.half){
+    if(s.synced && step!=1)discardPair(i);
+    else pairs[i]=PassByPair();
+    s.half=part;s.counter=counter;s.since=now;
+    for(int j=0;j<8;j++)s.data[j]=data[j];
+    return;
+  }
+  const uint8_t *one=first?data:s.data;
+  const uint8_t *two=first?s.data:data;
+  const uint8_t p1=first?counter:s.counter,p2=first?s.counter:counter;
+  const uint8_t offset=(p2-p1)&15;
+  const bool boundary=one[0]!=s.owner || !(one[1]&0x80);
+  const bool late=s.synced && !boundary && ((p1-s.p1)&15)>8;
+  const uint8_t expected=s.synced?((s.p2-s.p1)&15):0;
+  if(offset!=expected || late){
+    // Acquire a different phase only from two independently spaced pairs.
+    // Cross-cycle halves generally have a larger span than the gap between pairs.
+    const unsigned long span=now-s.since,gap=s.since-s.trialEnd;
+    const bool confirmed=s.trialP1!=255 && s.trialId==one[0] &&
+        s.trialOffset==offset && p1==((s.trialP1+1)&15) &&
+        gap>span && gap>s.trialSpan;
+    if(!confirmed){
+      s.trialP1=p1;s.trialOffset=offset;s.trialId=one[0];
+      s.trialSpan=span;s.trialEnd=now;
+      discardPair(i);classes[i].count=0;
+      // Keep only the latest half for recovery after a single dropped message.
+      s.half=part;s.counter=counter;s.since=now;
+      for(int j=0;j<8;j++)s.data[j]=data[j];
+      return;
+    }
+    loseTrack(i);
+  }
+  s.trialP1=255;
+  s.p1=p1;s.p2=p2;
+  s.owner=one[0];s.last=now;s.synced=true;
+  decodePart1(0x50+i,one);decodePart2(0x20+i,two);
+  t.slot=i;
+  t.newObject=(one[1]&0x80)==0;
+  t.lastMs=s.since;
+  observePart(i,s.half,s.counter);
+  t.lastMs=now;
+  observePart(i,part,counter);
+  s.half=0;
+}
+
+void rejectHalf(uint8_t i){
+  assembly[i].half=0;
+  discardPair(i);
+  classes[i].mask=classes[i].count=0;
+}
+
+void observeClass(uint8_t i,uint8_t part,uint8_t counter){
+  ClassTrack &c=classes[i];
+  RadarTarget &t=targets[i];
+  const unsigned long now=t.lastMs;
+  if(c.id!=255 && now-c.seen>CLASS_GAP_MS)loseTrack(i);
+  if(part==1 && !t.valid){loseTrack(i);return;}
+  if(c.last==counter){
+    // A replay must not replace the first half of a pending observation.
+    if(c.mask&part){c.mask=0;c.count=0;}
+    return;
+  }
+  if(c.mask && (counter!=c.counter || now-c.firstPart>PAIR_WINDOW_MS)){
+    c.mask=0;c.count=0;
+  }
+  if(c.mask&part){c.mask=0;c.count=0;return;}
+  if(!c.mask){c.firstPart=now;c.counter=counter;}
+  c.mask|=part;
+  if(c.mask!=3)return;
+  c.mask=0;
+  if(!t.valid || !t.measured || t.exstProb<MIN_EXIST_PROB_PERCENT){
+    c.count=0;c.confirmed=VisualClass::Unknown;
+    return;
+  }
+  // Loose discontinuity gates, not motion limits or FCW thresholds.
+  const float dt=(now-c.seen)*0.001f;
+  if(c.id!=255 && (
+     fabsf(t.x-c.x-c.vx*dt)>3.0f+10*dt || fabsf(t.y-c.y-c.vy*dt)>1.5f+5*dt ||
+     fabsf(t.vx-c.vx)>10+15*dt || fabsf(t.vy-c.vy)>5+10*dt))loseTrack(i);
+  if(counter!=((c.last+1)&15))c.count=0;
+  c.id=t.objId;c.last=counter;c.seen=now;
+  c.x=t.x;c.y=t.y;c.vx=t.vx;c.vy=t.vy;
+  // Briefly retain a confirmed icon across a noisy class change, but never
+  // count held evidence as a fresh pedestrian warning or extend it on misses.
+  if((!experimentOn(EXP_HOLD) && c.candidate!=t.type) || now-c.confirmedAt>CLASS_GAP_MS)
+    c.confirmed=VisualClass::Unknown;
+  if(!t.type || (t.type!=1 && !sessionActive)){
+    c.count=0;return;
+  }
+  if(c.candidate!=t.type){c.candidate=t.type;c.count=0;}
+  if(!c.count)c.start=now;
+  if(c.count<CLASS_REQUIRED)c.count++;
+  if(c.count>=CLASS_REQUIRED && now-c.start>=CLASS_MIN_MS){
+    c.confirmed=(VisualClass)t.type;c.confirmedAt=now;
+  }
+}
+
+void expireClasses(unsigned long now){
+  for(uint8_t i=0;i<40;i++){
+    ClassTrack &c=classes[i];
+    if(c.id!=255 && now-c.seen>CLASS_GAP_MS)loseTrack(i);
+    RadarTarget &t=targets[i];
+    if(assembly[i].half && now-assembly[i].since>PAIR_WINDOW_MS)rejectHalf(i);
+    if(assembly[i].rejected!=255 && now-assembly[i].rejectedMs>PAIR_WINDOW_MS)
+      assembly[i].rejected=255;
+    const bool lost1=t.gotP1 && now-t.partMs[0]>TARGET_TIMEOUT_MS;
+    const bool lost2=t.gotP2 && now-t.partMs[1]>TARGET_TIMEOUT_MS;
+    if((lost1 || lost2) && t.objId==stableTargetId)stableTargetId=255;
+    if(lost1 || lost2)t=RadarTarget();
+  }
+}
+
 void resetPassByTracks(){
   for(uint8_t i=0;i<40;i++)discardPair(i);
 }
@@ -523,6 +837,7 @@ void observePart(uint8_t slot,uint8_t part,uint8_t counter){
   // Retain raw freshness independently of pass-by eligibility and mode.
   t.partMs[part-1]=t.lastMs;
   t.partCounter[part-1]=counter;
+  observeClass(slot,part,counter);
   PassByPair &p=pairs[slot];
   PassByTrack &h=passByTracks[slot];
   const unsigned long now=t.lastMs;
@@ -557,7 +872,9 @@ bool passByInputsOk(unsigned long now){
     laneYawValid && now-passByYawSampleMs<=PASSBY_LINK_MS && uiSequence-yawEcho<=3 &&
     isfinite(laneYawDps) && fabsf(laneYawDps)<=1.5f &&
     isfinite(passByYawDps) && fabsf(passByYawDps)<=1.5f &&
-    gpsHasFix() && gpsSpeedValid && gpsSpeedKmh>=30.0f &&
+    gpsHasFix() && gpsSpeedValid && gps.speed.isValid() && gps.location.isValid() &&
+    gps.speed.age()<GPS_SPEED_TIMEOUT_MS && gps.location.age()<GPS_DATA_TIMEOUT_MS &&
+    isfinite(gpsSpeedKmh) && gpsSpeedKmh>=30.0f &&
     now-lastGpsValidSpeedMs<=GPS_SPEED_TIMEOUT_MS;
 }
 
@@ -567,7 +884,8 @@ void updatePassByTracks(){
   for(uint8_t i=0;i<40;i++){
     PassByPair &p=pairs[i];
     PassByTrack &h=passByTracks[i];
-    if((h.active && now-h.lastMs>PASSBY_MAX_GAP_MS) ||
+    if((assembly[i].half && now-assembly[i].since>PAIR_WINDOW_MS) ||
+       (h.active && now-h.lastMs>PASSBY_MAX_GAP_MS) ||
        (p.mask && !p.consumed && now-p.firstPartMs>PAIR_WINDOW_MS)){
       discardPair(i);
     }
@@ -621,11 +939,13 @@ void consumePassByPair(uint8_t i,unsigned long now){
       now-h.firstMs>=PASSBY_MIN_TRACK_MS;
 }
 
-// Keep suppression off until validated on recorded radar data.
-const bool PASSBY_SUPPRESSION_ENABLED=false;
-
+// Keep the analysis running independently of authorization. Never mask urgent TTC.
 bool isConfidentPassBy(const RadarTarget &t){
-  if(!PASSBY_SUPPRESSION_ENABLED)return false;
+  if(!experimentOn(EXP_PASS) || radarBlocked || !t.gotP1 || !t.gotP2 ||
+     !isfinite(t.exstProb) ||
+     t.partCounter[0]!=t.partCounter[1] || t.exstProb<MIN_EXIST_PROB_PERCENT ||
+     !isfinite(t.x) || !isfinite(t.y) || !isfinite(t.vx) || !isfinite(t.vy) ||
+     t.vx>=0 || t.x<=-t.vx*WARN2_TTC_SEC)return false;
   const unsigned long now=millis();
   if(!passByInputsOk(now) || !t.valid || !t.measured)return false;
   for(uint8_t i=0;i<40;i++){
@@ -640,7 +960,7 @@ bool isConfidentPassBy(const RadarTarget &t){
 bool isFrontTarget(const RadarTarget &t){
   if(!t.gotP1||!t.gotP2||!t.valid)return false;
   if(millis()-t.lastMs>TARGET_TIMEOUT_MS)return false;
-  if(t.x<MIN_TARGET_DIST_M||t.x>RADAR_MAX_DIST_M)return false;
+  if(t.x<(cityEnabled()?1.0f:MIN_TARGET_DIST_M)||t.x>RADAR_MAX_DIST_M)return false;
   if(t.exstProb<MIN_EXIST_PROB_PERCENT||!t.measured)return false;
 
   // Small hysteresis for an already selected target, never 4.5 m.
@@ -769,6 +1089,7 @@ uint16_t laneYawCrc16(const uint8_t *data,size_t len){
 Preferences laneSettingsPrefs;
 const uint8_t CMD_SETTINGS_SET=0x50, CMD_SETTINGS_GET=0x51, CMD_SETTINGS_RESET=0x52;
 float settingValue(uint8_t key){
+  if(key>=EXP_PASS && key<=EXP_HOLD)return preferences[key-EXP_PASS]?1.0f:0.0f;
   switch(key){
     case 1:return LANE_ONCOMING_ANGLE_DEG;
     case 2:return LANE_OTHER_ANGLE_DEG;
@@ -787,7 +1108,12 @@ bool validSensitivity(float value){
   return value==(float)SENS_NORMAL || value==(float)SENS_HIGH || value==(float)SENS_LOW;
 }
 
-bool applySetting(uint8_t key,float value){
+bool assignSetting(uint8_t key,float value){
+  if(key>=EXP_PASS && key<=EXP_HOLD){
+    if(value!=0 && value!=1)return false;
+    preferences[key-EXP_PASS]=value==1;
+    return true;
+  }
   if(!isfinite(value))return false;
   switch(key){
     case 1: if(value<0.3f||value>3.0f)return false; LANE_ONCOMING_ANGLE_DEG=value;break;
@@ -801,17 +1127,15 @@ bool applySetting(uint8_t key,float value){
     case 9: if(value<0.1f||value>3.0f)return false;WARNING_OTHER_ANGLE_DEG=value;break;
     case SETTING_SENSITIVITY:
       if(!validSensitivity(value))return false;
-      if(laneSettingsPrefs.putFloat("s10",value)!=sizeof(float))return false;
+      if(cityEnabled() && value!=(float)SENS_LOW)resetCity();
       sensitivity=(Sensitivity)(uint8_t)value;
       return true;
     default:return false;
   }
-  char keyName[8];snprintf(keyName,sizeof(keyName),"s%u",(unsigned)key);
-  laneSettingsPrefs.putFloat(keyName,settingValue(key));
   return true;
 }
-void resetLaneSettings(){
-  // Factory values matching the unmodified v12.3 firmware.
+void factoryValues(){
+  for(uint8_t i=0;i<6;i++)preferences[i]=(i==0 || i>=4);
   LANE_ONCOMING_ANGLE_DEG=0.5f;
   LANE_OTHER_ANGLE_DEG=1.5f;
   laneDynamicEnabled=true;
@@ -822,13 +1146,153 @@ void resetLaneSettings(){
   WARNING_ONCOMING_ANGLE_DEG=0.4f;
   WARNING_OTHER_ANGLE_DEG=1.0f;
   sensitivity=SENS_NORMAL;
-  for(uint8_t key=1;key<=LAST_SETTING;key++){
-    char name[8];snprintf(name,sizeof(name),"s%u",(unsigned)key);
-    laneSettingsPrefs.putFloat(name,settingValue(key));
+}
+
+const float defaults[]={0,0.5f,1.5f,1,1,1,6,3,0.4f,1.0f,0,1,0,0,0,1,1};
+bool settingsReady=false,resetPending=false;
+// SET 17 echoes the current stationarity grant. Never stored in NVS.
+// Integers up to 2^24 are represented exactly by the existing float payload.
+uint32_t sessionNonce=1;
+unsigned long stillSince=0,lastSessionEcho=0,lastStillCheck=0;
+bool checkingStill=false,stationary=false,echoSeen=false;
+bool experimentLink(){
+  const unsigned long now=millis();
+  return displayHeartbeatSeen && now-lastDisplayHeartbeatMs<=DISPLAY_HEARTBEAT_TIMEOUT_MS &&
+         echoSeen && now-lastSessionEcho<350;
+}
+bool stoppedForSettings(){
+  return stationary && experimentLink() && gpsHasFix() && gpsSpeedValid &&
+         gps.speed.isValid() && gps.location.isValid() && gps.speed.age()<600 && gps.location.age()<600 &&
+         gpsSpeedKmh>=0 && gpsSpeedKmh<=0.5f;
+}
+float sessionStatus(){
+  return (float)(sessionNonce*8u+(sessionActive?1:0)+(stoppedForSettings()?2:0)+
+                 ((!settingsReady || resetPending)?4:0));
+}
+void rotateGrant(){sessionNonce=sessionNonce%2097151u+1;}
+void stopExperiments(){
+  rotateGrant();
+  if(!sessionActive)return;
+  sessionActive=false;
+  resetCity();
+  resetPassByTracks();
+  for(auto &c:classes)c=ClassTrack();
+}
+bool setSession(float token){
+  if(token==0){stopExperiments();return true;}
+  if(sessionActive || !settingsReady || resetPending || !stoppedForSettings() ||
+     token!=sessionStatus())return false;
+  rotateGrant();
+  sessionActive=true;
+  resetPassByTracks();
+  return true;
+}
+void serviceExperiments(){
+  const unsigned long now=millis();
+  const bool wasStill=stationary,wasActive=sessionActive;
+  if(!experimentLink()){
+    if(echoSeen && now-lastSessionEcho>=350)echoSeen=false;
+    if(sessionActive)stopExperiments();
   }
+  if(!experimentLink() || !gpsHasFix() || !gpsSpeedValid || !gps.speed.isValid() || !gps.location.isValid() ||
+     gps.speed.age()>=600 || gps.location.age()>=600 ||
+     !(gpsSpeedKmh>=0 && gpsSpeedKmh<=0.5f)){
+    checkingStill=stationary=false;
+  }else{
+    if(!checkingStill || now-lastStillCheck>600){checkingStill=true;stillSince=now;}
+    stationary=now-stillSince>=2000;
+  }
+  lastStillCheck=now;
+  if(wasStill!=stationary)rotateGrant();
+  if(wasStill!=stationary || wasActive!=sessionActive)sendSettingReply(SESSION_KEY);
+}
+float checkedRead(const char *name){
+  float v=laneSettingsPrefs.getFloat(name,NAN);
+  if(!isfinite(v))v=laneSettingsPrefs.getFloat(name,NAN);
+  return v;
+}
+
+float resetIntent(){
+  if(!laneSettingsPrefs.isKey("rst"))return 0;
+  return checkedRead("rst");
+}
+
+bool persistValue(uint8_t key,float value){
+  char name[8];snprintf(name,sizeof(name),"s%u",(unsigned)key);
+  return laneSettingsPrefs.putFloat(name,value)==sizeof(float) &&
+         checkedRead(name)==value;
+}
+
+bool applySetting(uint8_t key,float value){
+  if(key==SESSION_KEY)return setSession(value);
+  if(!settingsReady || resetPending || key<1 || key>LAST_SETTING)return false;
+  if(key>=EXP_PASS){
+    if(!stoppedForSettings())return false;
+    stopExperiments(); // changed preferences always require a fresh confirmation
+  }
+  const float before=settingValue(key);
+  if(!assignSetting(key,value))return false;
+  char name[8];snprintf(name,sizeof(name),"s%u",(unsigned)key);
+  if(laneSettingsPrefs.isKey(name)){
+    const float stored=checkedRead(name);
+    if(stored==value)return true;
+  }else if(value==defaults[key])return true;
+  if(persistValue(key,value))return true;
+  // A failed verification cannot undo a flash write. Reconcile this key
+  // independently, keeping the last valid live value if still unreadable.
+  const float actual=checkedRead(name);
+  assignSetting(key,before);
+  if(isfinite(actual))assignSetting(key,actual);
+  return actual==value;
+}
+
+void readStoredSettings();
+void resetLaneSettings(){
+  stopExperiments();
+  checkingStill=stationary=false;
+  stillSince=lastStillCheck=0;
+  if(!settingsReady)return;
+  const float intent=resetIntent();
+  resetPending=intent!=0;
+  if(resetPending && intent!=1)return; // unknown marker, never guess on boot
+  const bool lowerUrgentFirst=WARN2_TTC_SEC>=defaults[6];
+  for(uint8_t n=1;n<=LAST_SETTING;n++){
+    const uint8_t k=lowerUrgentFirst && (n==6 || n==7)?13-n:n;
+    char name[8];snprintf(name,sizeof(name),"s%u",(unsigned)k);
+    if(!laneSettingsPrefs.isKey(name))continue; // absent already means factory
+    if(checkedRead(name)==defaults[k])continue;
+    if(!resetPending){
+      const bool written=laneSettingsPrefs.putFloat("rst",1)==sizeof(float);
+      const float marker=checkedRead("rst");
+      resetPending=marker!=0;
+      if(!written || marker!=1)return;
+    }
+    if(!persistValue(k,defaults[k])){
+      readStoredSettings();
+      return;
+    }
+  }
+  // Verify all stored keys before clearing the durable intent.
+  readStoredSettings();
+  for(uint8_t k=1;k<=LAST_SETTING;k++){
+    char name[8];snprintf(name,sizeof(name),"s%u",(unsigned)k);
+    if(laneSettingsPrefs.isKey(name) && checkedRead(name)!=defaults[k])return;
+  }
+  if(resetPending && laneSettingsPrefs.putFloat("rst",0)==sizeof(float) &&
+     checkedRead("rst")==0)resetPending=false;
+}
+
+void loadLaneSettings(){
+  stopExperiments();
+  settingsReady=laneSettingsPrefs.begin("lane-v12",false);
+  if(!settingsReady)return;
+  readStoredSettings();
+  const float intent=resetIntent();
+  resetPending=intent!=0;
+  if(intent==1)resetLaneSettings();
 }
 void sendSettingReply(uint8_t key){
-  const float value=settingValue(key);
+  const float value=key==SESSION_KEY?sessionStatus():settingValue(key);
   if(!isfinite(value))return;
   uint8_t packet[9]={0xD4,0x4D,key};
   memcpy(packet+3,&value,4);
@@ -836,13 +1300,13 @@ void sendSettingReply(uint8_t key){
   packet[7]=(uint8_t)crc;packet[8]=(uint8_t)(crc>>8);
   DisplaySerial.write(packet,sizeof(packet));
 }
-void loadLaneSettings(){
-  laneSettingsPrefs.begin("lane-v12",false);
-  sensitivity=SENS_NORMAL;
+void readStoredSettings(){
+  factoryValues();
   for(uint8_t key=1;key<=LAST_SETTING;key++){
     char name[8];snprintf(name,sizeof(name),"s%u",(unsigned)key);
     if(laneSettingsPrefs.isKey(name)){
-      float value=laneSettingsPrefs.getFloat(name,NAN);
+      float value=checkedRead(name);
+      if(key>=EXP_PASS){assignSetting(key,value);continue;}
       // Load only validated values, do not rewrite flash on startup.
       switch(key){
         case 1:if(value>=0.3f&&value<=3.0f)LANE_ONCOMING_ANGLE_DEG=value;break;
@@ -883,8 +1347,12 @@ void processDisplayCommands(){
       cmd=b;
       if(cmd==CMD_LANE_YAW){yawPos=1;state=3;}
       else if(cmd==CMD_SETTINGS_SET){settingPos=0;state=4;}
-      else if(cmd==CMD_SETTINGS_GET){state=0;for(uint8_t k=1;k<=LAST_SETTING;k++)sendSettingReply(k);}
-      else if(cmd==CMD_SETTINGS_RESET){state=0;resetLaneSettings();for(uint8_t k=1;k<=LAST_SETTING;k++)sendSettingReply(k);}
+      else if(cmd==CMD_SETTINGS_GET || cmd==CMD_SETTINGS_RESET){
+        state=0;
+        // RESET always disarms and restores preferences. No GPS grant needed.
+        if(cmd==CMD_SETTINGS_RESET)resetLaneSettings();
+        for(uint8_t k=1;k<=SESSION_KEY;k++)sendSettingReply(k);
+      }
       else{
         state=0;
         if(cmd==1)setRadarPower(!radarPowerOn);
@@ -903,7 +1371,10 @@ void processDisplayCommands(){
         memcpy(&echo,yawBuf+6,sizeof(echo));
         memcpy(&current,yawBuf+10,sizeof(current));
         const uint16_t received=yawBuf[15]|((uint16_t)yawBuf[16]<<8);
-        if(laneYawCrc16(yawBuf,15)==received && yawBuf[1]==1 && yawBuf[14]<=50 &&
+        const bool freshEcho=laneYawCrc16(yawBuf,15)==received && uiSequence-echo<=3;
+        // A valid transport echo is also available with an invalid gyro.
+        if(freshEcho){lastSessionEcho=now;echoSeen=true;}
+        if(freshEcho && yawBuf[1]==1 && yawBuf[14]<=50 &&
            isfinite(value) && fabsf(value)<=45.0f && isfinite(current) && uiSequence-echo<=3){
           laneYawDps=value;laneYawRxMs=now;yawEcho=echo;laneYawValid=true;
           passByYawDps=current;passByYawSampleMs=now-yawBuf[14];
@@ -918,8 +1389,10 @@ void processDisplayCommands(){
         uint8_t payload[6]={CMD_SETTINGS_SET,settingBuf[0],settingBuf[1],settingBuf[2],settingBuf[3],settingBuf[4]};
         if(laneYawCrc16(payload,sizeof(payload))==received){
           float value;memcpy(&value,settingBuf+1,4);
-          if(applySetting(settingBuf[0],value))sendSettingReply(settingBuf[0]);
-          else sendSettingReply(settingBuf[0]); // authoritative value on rejection
+          const uint8_t key=settingBuf[0];
+          applySetting(key,value);
+          sendSettingReply(key); // authoritative even on rejection
+          if(key>=EXP_PASS && key<=EXP_HOLD)sendSettingReply(SESSION_KEY);
         }
         state=0;
       }
@@ -927,19 +1400,172 @@ void processDisplayCommands(){
   }
 }
 
-uint8_t updateWarnings(bool hasMain,const RadarTarget &m){
-  bool w1=false,w2=false;
-  if(hasMain&&radarPowerOn&&inWarningSector(m)){
-    float ttc;bool tv=calcTtc(m,ttc);
-    if(tv){w2=ttc<WARN2_TTC_SEC;w1=!w2&&ttc<WARN1_TTC_SEC;}
-    else {w2=m.x<WARN2_DIST_M;w1=!w2&&m.x<WARN1_DIST_M;}
-  }
-  digitalWrite(AUDIO_WARN1_PIN,((w1 && warning1Enabled)==AUDIO_ACTIVE_HIGH)?HIGH:LOW);
-  digitalWrite(AUDIO_WARN2_PIN,((w2 && warning2Enabled)==AUDIO_ACTIVE_HIGH)?HIGH:LOW);
-  return w2 ? RISK_RED : (w1 ? RISK_YELLOW : RISK_GREEN);
+// Opt-in LOW only. No inference of physical near range from the DBC.
+const float PROXIMITY_DISTANCE_M=3.0f;
+const float PROXIMITY_REPEAT_STEP_M=0.5f;
+const float PROXIMITY_REARM_DISTANCE_M=4.0f;
+const unsigned long PROXIMITY_PULSE_MS=300;
+const unsigned long CITY_CONFIRM_MS=80;
+const unsigned long CITY_TREND_MS=400;
+
+struct CityTrace {
+  unsigned long seen=0,window=0,candidateSince=0;
+  float x=0,y=0,vx=0,vy=0,anchor=0,notified=0,seconds=-1;
+  uint8_t counter=255,hits=0,action=0;
+  bool closing=false;
+};
+// Indexed by radar ID, never by display position.
+CityTrace cityTracks[255];
+uint8_t pulseOwner=255;
+unsigned long pulseStart=0;
+bool cityPulse=false;
+
+void forgetCity(uint8_t id){
+  if(id==255)return;
+  cityTracks[id]=CityTrace();
+  if(pulseOwner==id){pulseOwner=255;cityPulse=false;}
 }
 
-// Extra city TTC is visual only. Never feed it into the audio path.
+void sampleCity(const RadarTarget &m,CityTrace &c,unsigned long now,bool primary){
+  const uint8_t counter=m.partCounter[0];
+  if(c.counter!=255 && now-c.seen>TARGET_TIMEOUT_MS)forgetCity(m.objId);
+  if(c.counter==counter && c.seen==m.lastMs)return;
+  const float dt=(m.lastMs-c.seen)*0.001f;
+  if(c.counter!=255 && (fabsf(m.x-c.x-c.vx*dt)>3+10*dt ||
+     fabsf(m.y-c.y-c.vy*dt)>1.5f+5*dt || fabsf(m.vx-c.vx)>10+15*dt ||
+     fabsf(m.vy-c.vy)>5+10*dt))forgetCity(m.objId);
+  if(c.counter==255 || counter!=((c.counter+1)&15)){
+    c.hits=0;c.action=0;c.anchor=m.x;c.window=m.lastMs;c.closing=false;
+  }
+  c.counter=counter;c.seen=m.lastMs;c.x=m.x;c.y=m.y;c.vx=m.vx;c.vy=m.vy;
+  const unsigned long elapsed=m.lastMs-c.window;
+  const float reduction=c.anchor-m.x;
+  // A net change over several cycles, not monotonic frame-to-frame TTC.
+  if(elapsed>=CITY_CONFIRM_MS)c.closing=reduction>=0.03125f;
+  if(elapsed>=CITY_TREND_MS){c.window=m.lastMs;c.anchor=m.x;}
+  c.seconds=-1;
+  if(c.closing && m.vx<0 && fabsf(m.vy)<=1.5f)
+    c.seconds=m.x/(-m.vx);
+
+  if(!primary){c.hits=0;c.action=0;return;}
+  const float limit=c.notified>0?c.notified-PROXIMITY_REPEAT_STEP_M:PROXIMITY_DISTANCE_M;
+  const uint8_t action=m.x<=limit?1:(c.notified>0 && m.x>=PROXIMITY_REARM_DISTANCE_M?2:0);
+  if(!action || action!=c.action){c.hits=0;c.action=action;c.candidateSince=m.lastMs;}
+  if(!action)return;
+  if(c.hits<3)c.hits++;
+  if(c.hits<3 || m.lastMs-c.candidateSince<CITY_CONFIRM_MS)return;
+  c.hits=0;c.action=0;
+  if(action==2){c.notified=0;return;}
+  c.notified=m.x; // consume once, including while muted or overridden
+  if(!cityPulse && warning1Enabled && (pulseOwner!=m.objId || now-pulseStart>=PROXIMITY_PULSE_MS+100)){
+    cityPulse=true;pulseStart=now;pulseOwner=m.objId;
+  }
+}
+
+void cityRisk(const RadarTarget &m,bool primary,bool &w1,bool &w2){
+  const unsigned long now=millis();
+  if(m.objId==255 || !m.valid || !m.measured || !m.gotP1 || !m.gotP2 ||
+     m.exstProb<MIN_EXIST_PROB_PERCENT || now-m.partMs[0]>TARGET_TIMEOUT_MS ||
+     now-m.partMs[1]>TARGET_TIMEOUT_MS)return;
+  float seconds;
+  if(calcTtc(m,seconds)){
+    if(seconds<WARN2_TTC_SEC)w2=true;
+    else if(seconds<WARN1_TTC_SEC)w1=true;
+  }
+  if(radarBlocked || m.partCounter[0]!=m.partCounter[1])return;
+  CityTrace &c=cityTracks[m.objId];
+  sampleCity(m,c,now,primary);
+  if(c.seconds>0){
+    if(c.seconds<WARN2_TTC_SEC)w2=true;
+    else if(c.seconds<WARN1_TTC_SEC)w1=true;
+  }
+}
+
+bool cityAudio(bool eligible,const RadarTarget &m,bool &w1,bool &w2,uint8_t &mainRisk){
+  const unsigned long now=millis();
+  if(!eligible || !radarSeen || radarBlocked || pulseOwner!=m.objId ||
+     now-pulseStart>=PROXIMITY_PULSE_MS)cityPulse=false;
+  if(eligible && radarSeen)cityRisk(m,true,w1,w2);
+  // Keep the displayed ID, risk and TTC attached to the selected object.
+  mainRisk=w2?RISK_RED:(w1?RISK_YELLOW:RISK_GREEN);
+  if(radarPowerOn && radarSeen){
+    for(const auto &other:targets){
+      if(other.objId==m.objId || !isFrontTarget(other) || !inWarningSector(other))continue;
+      cityRisk(other,false,w1,w2);
+    }
+  }
+  if(w2 && warning2Enabled)w1=false;
+  if(w1 || w2 || !warning1Enabled || !displayHeartbeatSeen ||
+     now-lastDisplayHeartbeatMs>DISPLAY_HEARTBEAT_TIMEOUT_MS)cityPulse=false;
+  return cityPulse;
+}
+
+void driveAudio(bool w1,bool w2){
+  digitalWrite(AUDIO_WARN1_PIN,((w1 && warning1Enabled)==AUDIO_ACTIVE_HIGH)?HIGH:LOW);
+  digitalWrite(AUDIO_WARN2_PIN,((w2 && warning2Enabled)==AUDIO_ACTIVE_HIGH)?HIGH:LOW);
+}
+
+void resetCity(){
+  if(cityPulse)driveAudio(false,false);
+  for(auto &c:cityTracks)c=CityTrace();
+  cityPulse=false;pulseStart=0;pulseOwner=255;
+}
+
+// Experimental icon hints in the valid byte, bit 0 still denotes a valid target.
+// No class can change risk, longitudinal selection, TTC or authorize suppression.
+uint8_t experimentType(const RadarTarget &t,bool requireHold){
+  if(!sessionActive || radarBlocked || t.slot>=40 || !t.gotP1 || !t.gotP2 ||
+     !t.valid || !t.measured || t.exstProb<MIN_EXIST_PROB_PERCENT ||
+     t.partCounter[0]!=t.partCounter[1])return 0;
+  const unsigned long now=millis();
+  const ClassTrack &c=classes[t.slot];
+  if(c.id!=t.objId || c.last!=t.partCounter[0] || c.seen!=t.lastMs ||
+     now-t.partMs[0]>TARGET_TIMEOUT_MS || now-t.partMs[1]>TARGET_TIMEOUT_MS)return 0;
+  return requireHold?(uint8_t)c.confirmed:t.type;
+}
+uint8_t uiValidity(const RadarTarget &t){
+  if(!sessionActive)return 1;
+  const uint8_t type=experimentType(t,experimentOn(EXP_HOLD));
+  if(type==2 && experimentOn(EXP_TRUCK))return 3;
+  if(type==3 && sensitivity==SENS_HIGH && experimentOn(EXP_PED_ICON))return 5;
+  return 1;
+}
+bool pedestrianRequest(){
+  if(sensitivity!=SENS_HIGH || !experimentOn(EXP_PED_WARN) || !warning1Enabled ||
+     !radarPowerOn || !radarSeen || radarBlocked)return false;
+  for(const auto &t:targets){
+    if(t.type==3 && experimentType(t,true)==3 && classes[t.slot].count>=CLASS_REQUIRED &&
+       isFrontTarget(t) && inWarningSector(t))return true;
+  }
+  return false;
+}
+
+uint8_t updateWarnings(bool hasMain,const RadarTarget &m){
+  bool w1=false,w2=false,pulse=false;
+  const bool eligible=hasMain && radarPowerOn && inWarningSector(m);
+  if(eligible){
+    float ttc;bool tv=calcTtc(m,ttc);
+    if(tv){w2=ttc<WARN2_TTC_SEC;w1=!w2&&ttc<WARN1_TTC_SEC;}
+    else if(!cityEnabled())
+    {w2=m.x<WARN2_DIST_M;w1=!w2&&m.x<WARN1_DIST_M;}
+  }
+  uint8_t mainRisk=w2?RISK_RED:(w1?RISK_YELLOW:RISK_GREEN);
+  if(cityEnabled())pulse=cityAudio(eligible,m,w1,w2,mainRisk);
+  else cityPulse=false;
+  if(!w1 && !w2 && pedestrianRequest())w1=true;
+  driveAudio(w1 || pulse,w2);
+  return mainRisk;
+}
+
+void expireCityPulse(){
+  // A hazard cancels cityPulse before driveAudio(), so its outputs cannot
+  // be cleared by an old pulse deadline.
+  if(cityPulse && millis()-pulseStart>=PROXIMITY_PULSE_MS){
+    cityPulse=false;driveAudio(false,false);
+  }
+}
+
+// GPS-based visual estimate, separate from the experimental radar trend.
 bool cityTtc(const RadarTarget &t,float &ttc){
   ttc=-1.0f;
   const unsigned long now=millis();
@@ -966,6 +1592,13 @@ uint8_t visualRisk(const RadarTarget &t,uint8_t warning,float &ttc){
       if(ttc<HIGH_YELLOW_SEC)return RISK_YELLOW;
     }
     return risk;
+  }
+  if(cityEnabled() && !tv && t.objId!=255){
+    const CityTrace &c=cityTracks[t.objId];
+    if(c.seen==t.lastMs && c.seconds>0)ttc=c.seconds;
+    else cityTtc(t,ttc);
+    risk=ttc>0?riskFor(t,true,ttc):RISK_GREEN;
+    return warning>risk?warning:risk;
   }
   if(!tv && cityTtc(t,ttc)){
     const uint8_t city=riskFor(t,true,ttc);
@@ -1020,14 +1653,43 @@ void sendUiFrame(){
   if(hasMain){
     float ttc=-1.0f;
     const uint8_t risk=visualRisk(mainT,warning,ttc);
-    f.mainTarget={1,mainT.objId,mainT.type,risk,mainT.x,mainT.y,mainT.vx,ttc};
+    f.mainTarget={uiValidity(mainT),mainT.objId,mainT.type,risk,mainT.x,mainT.y,mainT.vx,ttc};
   }
-  for(uint8_t i=0;i<n;i++) f.secondary[i]={1,sec[i].objId,sec[i].type,0,sec[i].x,sec[i].y,sec[i].vx,-1.0f};
+  for(uint8_t i=0;i<n;i++) f.secondary[i]={uiValidity(sec[i]),sec[i].objId,sec[i].type,0,sec[i].x,sec[i].y,sec[i].vx,-1.0f};
 
   f.crc=crc16((uint8_t*)&f,sizeof(f)-2);
   DisplaySerial.write((uint8_t*)&f,sizeof(f));
 }
 
+
+uint8_t driveFlags(unsigned long now){
+  uint8_t flags=sessionActive?4:0;
+  if(trip.good && now-trip.received>TRIP_GAP_MS)loseTripFix();
+  if(trip.good && gpsHasFix() && gpsSpeedValid &&
+     gps.speed.age()<GPS_SPEED_TIMEOUT_MS && gps.location.age()<GPS_DATA_TIMEOUT_MS &&
+     fabsf(trip.kmh-gpsSpeedKmh)<0.001f){
+    flags|=1;
+    if(trip.courseGood && trip.kmh>=5.0f)flags|=2;
+  }
+  return flags;
+}
+void sendDriveInfo(){
+  static uint32_t previous=0;
+  static unsigned long last=0;
+  static uint8_t lastFlags=255;
+  if(previous==uiSequence)return;
+  previous=uiSequence;
+  const unsigned long now=millis();
+  uint8_t flags=driveFlags(now);
+  if(now-last<200 && flags==lastFlags)return;
+  DriveInfo f={};
+  f.magic=DRIVE_MAGIC;f.version=1;f.flags=flags;f.sequence=uiSequence;
+  f.tripDm=(uint32_t)fmin(4294967295.0,trip.meters*10.0);
+  f.courseCdeg=trip.courseCdeg;
+  f.crc=crc16((uint8_t*)&f,sizeof(f)-2);
+  DisplaySerial.write((uint8_t*)&f,sizeof(f));
+  last=now;lastFlags=flags;
+}
 
 // Diagnostic LED patterns (active HIGH):
 //   everything OK              -> 80 ms flash every 2 s
@@ -1072,6 +1734,7 @@ void updateStatusLed(){
 
 void setup(){
   Serial.begin(115200);
+  sessionNonce=esp_random()%2097151u+1;
   loadLaneSettings();
   pinMode(HEATER_CURRENT_ADC_PIN,INPUT);
   analogReadResolution(12);
@@ -1089,12 +1752,15 @@ void setup(){
 }
 
 void loop(){
-  processDisplayCommands();
   readGps();
+  serviceExperiments();
+  processDisplayCommands();
   sendVehicleInputs();
   readCan();
   updateHeaterCurrent();
   updatePassByTracks();
   sendUiFrame();
+  sendDriveInfo();
+  expireCityPulse();
   updateStatusLed();
 }
