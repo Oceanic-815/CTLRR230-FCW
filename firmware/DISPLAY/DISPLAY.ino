@@ -237,7 +237,7 @@ bool initQmiDirect(){
   uint8_t v=0;
   if(!qmiRead(0x02,&v,1) || !qmiWrite(0x02,v|0x40))return false; // auto increment
   if(!qmiWrite(0x03,0x16))return false; // CTRL2: accel +/-4g, 125 Hz
-  if(!qmiWrite(0x04,0x45))return false; // CTRL3: gyro +/-512 dps, 125 Hz
+  if(!qmiWrite(0x04,0x45))return false; // CTRL3: gyro +/-256 dps, ODR 224.2 Hz
   if(!qmiRead(0x08,&v,1) || !qmiWrite(0x08,(v&~0x03)|0x03))return false; // accel + gyro on
   delay(10);
   Serial.println("QMI8658 direct I2C OK");
@@ -264,6 +264,47 @@ static bool readGyroDirect(float &gx,float &gy,float &gz){
   return true;
 }
 
+
+// Visual attitude only. Neither gravity correction nor GPS acceleration
+// feeds the vertical gyro projection used for the road and WROOM.
+bool horizonAccelerating();
+bool horizonInitialized=false;
+float pitchTrust=1.0f;
+void fuseHorizon(float rollAcc,float pitchAcc,float magnitude,
+                 float wx,float wy,float wz,float dt){
+  if(!horizonInitialized){
+    attitudeRoll=rollAcc;
+    attitudePitch=pitchAcc;
+    horizonInitialized=true;
+    pitchTrust=1.0f;
+    return;
+  }
+  // In the calibrated basis g=(sin(r)cos(p),-sin(p),cos(r)cos(p)).
+  // Differentiate with dg/dt = g cross omega. Rates are in deg/s.
+  if(gyroBiasValid){
+    // CTRL3 range 4 is +/-256 dps. readGyroDirect and the bias calibration
+    // retain the legacy 512 scale for yaw. Convert only these local copies.
+    constexpr float scale=256.0f/512.0f;
+    wx*=scale;wy*=scale;wz*=scale;
+    const float r=attitudeRoll*(PI/180.0f);
+    const float p=clampf(attitudePitch,-75,75)*(PI/180.0f);
+    const float sr=sinf(r),cr=cosf(r);
+    attitudeRoll+=dt*(-wy-tanf(p)*(sr*wx+cr*wz));
+    attitudePitch+=dt*(sr*wz-cr*wx);
+  }
+  const float dev=fabsf(magnitude-1.0f);
+  const float error=pitchAcc-attitudePitch;
+  const bool accelerating=horizonAccelerating();
+  // A fast accelerometer change alone is not evidence of body rotation.
+  // Retain a slow absolute reference even without a speed observation.
+  const bool disturbed=accelerating || dev>0.04f ||
+                       (dev>0.004f && fabsf(error)>1.5f);
+  if(disturbed && gyroBiasValid)pitchTrust=0.015f;
+  else pitchTrust+=(1.0f-pitchTrust)*(1.0f-expf(-dt/0.25f));
+  const float rollTau=dev>0.04f?1.2f:0.30f;
+  attitudeRoll+=(rollAcc-attitudeRoll)*(1.0f-expf(-dt/rollTau));
+  attitudePitch+=error*(1.0f-expf(-dt*pitchTrust/0.35f));
+}
 
 void updateImu(){
   if(!imuOk || !attitudeCalibrated){gyroSampleValid=false;return;}
@@ -350,65 +391,29 @@ void updateImu(){
   float rollAcc =atan2f(gx,gz)*180.0f/PI;
   float pitchAcc=atan2f(-gy,sqrtf(gx*gx+gz*gz))*180.0f/PI;
 
-  // Gyro is used as a MOTION/DYNAMICS detector, not as the source of the
-  // absolute attitude. This avoids wrong-axis integration fighting gravity.
-  float gyroMag=sqrtf(wx*wx+wy*wy+wz*wz);
-  float dev=fabsf(amag-1.0f);
-
-  // Detect whether the gravity-derived angle is genuinely moving.
-  static float prevRollAcc=0.0f, prevPitchAcc=0.0f;
-  static bool havePrev=false;
-  float accAngleRate=0.0f;
-  if(havePrev){
-    float dr=(rollAcc-prevRollAcc)/dt;
-    float dp=(pitchAcc-prevPitchAcc)/dt;
-    accAngleRate=sqrtf(dr*dr+dp*dp);
-  }
-  prevRollAcc=rollAcc;
-  prevPitchAcc=pitchAcc;
-  havePrev=true;
-
-  // FAST response to a real tilt:
-  // If gyro sees rotation, immediately follow the absolute accel attitude.
-  // This gives approximately the responsive feel of v11.22l.
-  float tau;
-
-  if(gyroMag>2.0f || accAngleRate>5.0f){
-    tau=0.055f;  // real physical rotation: ~55 ms
-  }else if(dev<0.035f){
-    tau=0.090f;  // stationary / clean 1g: quickly settle to true attitude
-  }else if(dev<0.10f){
-    tau=0.22f;   // mild linear acceleration: more cautious
-  }else{
-    tau=0.65f;   // strong acceleration/braking: heavily suppress false tilt
-  }
-
-  float alpha=1.0f-expf(-dt/tau);
-  attitudeRoll +=(rollAcc-attitudeRoll)*alpha;
-  attitudePitch+=(pitchAcc-attitudePitch)*alpha;
-
-  // Tiny deadband only at true rest.
-  if(gyroMag<0.8f && dev<0.02f){
-    if(fabsf(attitudeRoll)<0.08f)attitudeRoll=0.0f;
-    if(fabsf(attitudePitch)<0.08f)attitudePitch=0.0f;
-  }
+  fuseHorizon(rollAcc,pitchAcc,amag,wx*x0x+wy*x0y+wz*x0z,
+              wx*y0x+wy*y0y+wz*y0z,yawVerticalDps,dt);
 }
 
 
 const float CITY_LIMIT_M=100.0f, CITY_COLOR_M=70.0f, CITY_RELEASE_M=71.0f;
-const unsigned long CITY_RETURN_MS=1500;
+const unsigned long CITY_RETURN_MS=2000;
 bool modeConfirmed=false,cityMode=false,needModeSync=false;
 uint8_t cityNearId=0xFF;
 bool cityHold=false,cityBaseHorizon=true,wasCity=false;
-unsigned long lastCityDangerMs=0;
+bool cityMissing=false;
+unsigned long cityMissingSince=0;
 
 void invalidateMode(){
   modeConfirmed=false;
   cityMode=false;
   needModeSync=true;
   cityNearId=0xFF;
-  cityHold=false;
-  wasCity=false;
+  // A brief UART gap invalidates the profile and data, not the page timer.
+  if(!linkOk || millis()-lastFrameMs<350 || millis()-lastFrameMs>1000){
+    cityHold=false;
+    wasCity=false;
+  }
 }
 
 bool cityFresh(){
@@ -421,7 +426,32 @@ bool cityDanger(){
          (t.risk==RISK_YELLOW || t.risk==RISK_RED);
 }
 
+// LOW owns only the page. A secondary, an old sprite or a warning level
+// cannot start or renew the hold. Do not copy target data into this state.
+void updateCityPageHold(){
+  if(!linkOk || !ui.radarPower || !ui.radarSeen || ui.radarBlocked ||
+     (modeConfirmed && !cityMode)){
+    cityHold=false;
+    return;
+  }
+  const UiTarget &t=ui.mainTarget;
+  // An invisible, non-alerting primary beyond the LOW viewport must not
+  // keep an empty road on screen. Distant FCW still takes priority.
+  if(cityFresh() && (t.valid&1) && t.id!=255 && isfinite(t.x) && t.x>0 && isfinite(t.y) &&
+     (t.x<=CITY_LIMIT_M || cityDanger())){
+    cityHold=true;
+    cityMissing=false;
+  }else if(cityHold){
+    if(!cityMissing){
+      cityMissing=true;
+      cityMissingSince=lastFrameMs;
+    }
+    if(millis()-cityMissingSince>=CITY_RETURN_MS)cityHold=false;
+  }
+}
+
 void updateAttitudeMode(){
+  updateCityPageHold();
   if(cityMode && linkOk){
     const UiTarget &t=ui.mainTarget;
     if(!cityFresh() || !t.valid || t.id!=cityNearId || t.x>=CITY_RELEASE_M)cityNearId=0xFF;
@@ -432,13 +462,12 @@ void updateAttitudeMode(){
       if(ui.gpsSpeed<=2.0f)cityBaseHorizon=true;
       else if(ui.gpsSpeed>=5.0f)cityBaseHorizon=false;
     }
-    if(!cityFresh() || ui.radarBlocked)cityHold=false;
-    else if(cityDanger()){cityHold=true;lastCityDangerMs=millis();}
-    else if(millis()-lastCityDangerMs>=CITY_RETURN_MS)cityHold=false;
+    // The speed hysteresis runs even while the radar page has priority.
     attitudeMode=cityBaseHorizon && !cityHold;
     return;
   }
-  wasCity=false;cityHold=false;cityNearId=0xFF;
+  if(cityHold){attitudeMode=false;return;} // waiting for profile resync
+  wasCity=false;cityNearId=0xFF;
   if(!linkOk){
     attitudeMode=true;
     return;
@@ -491,8 +520,12 @@ static void updateDisplayAttitude(){
   // Faster response outside the zero zone; quieter at rest.
   const float tau=(rollActive||pitchActive)?0.065f:0.22f;
   const float alpha=1.0f-expf(-dt/tau);
-  displayRoll += (targetRoll-displayRoll)*alpha;
-  displayPitch += (targetPitch-displayPitch)*alpha;
+  // Also reject subpixel jitter on a slope, not just around level.
+  const float quiet=0.16f;
+  if(!rollActive || fabsf(targetRoll-displayRoll)>quiet)
+    displayRoll += (targetRoll-displayRoll)*alpha;
+  if(!pitchActive || fabsf(targetPitch-displayPitch)>quiet)
+    displayPitch += (targetPitch-displayPitch)*alpha;
   if(fabsf(displayRoll)<0.025f && !rollActive)displayRoll=0.0f;
   if(fabsf(displayPitch)<0.025f && !pitchActive)displayPitch=0.0f;
 }
@@ -678,6 +711,7 @@ static void stripHudText(const char *txt,int x,int y,int stripY,uint16_t color){
     }
   }
 }
+bool showExperiment();
 static void compositeHudHeaderIntoStrip(int stripY){
   const char *left;
   uint16_t leftColor;
@@ -698,6 +732,8 @@ static void compositeHudHeaderIntoStrip(int stripY){
   int rx=248+(142-hudTextWidth(right))/2;
   stripHudText(left,lx,38,stripY,leftColor);
   stripHudText(right,rx,38,stripY,rightColor);
+  if(stripY<52 && stripY+STRIP_H>38 && !doorOpen && showExperiment())
+    stripHudText("EXP",ui.radarPower?216:228,38,stripY,RGB565(192,132,252));
 }
 
 // Tiny 3x5 pitch labels, rendered into the same moving/rotating strips.
@@ -1014,6 +1050,7 @@ bool readFrame(){
             }
             if(f.gpsState!=2)drive.flags&=~3;
             ui=f;lastFrameMs=millis();linkOk=true;got=true;
+            if(cityMode)updateCityPageHold(); // include intermediate frames in a burst
             used=sizeof(f);
           }
         }
@@ -1065,6 +1102,26 @@ uint16_t riskColor(uint8_t r){
   if(r==RISK_RED)return RGB565_RED;
   if(r==RISK_YELLOW)return RGB565_YELLOW;
   return RGB565_GREEN;
+}
+
+// DriveInfo supplies the validity bit and the speed from its paired UiFrame.
+// Use only distinct, recent packets; reception time approximates GPS time.
+bool horizonAccelerating(){
+  static bool haveSpeed=false,changing=false;
+  static unsigned long stamp=0;
+  static float speed=0;
+  if(!driveFresh() || !(drive.flags&1) || ui.gpsState!=2 ||
+     !isfinite(driveSpeed) || driveSpeed<0 || driveSpeed>270){
+    haveSpeed=false;
+    return false;
+  }
+  const unsigned long elapsed=driveMs-stamp;
+  if(!haveSpeed || elapsed>=120){
+    changing=haveSpeed && elapsed<=600 &&
+             fabsf(driveSpeed-speed)*1000.0f>0.6f*3.6f*elapsed;
+    haveSpeed=true;stamp=driveMs;speed=driveSpeed;
+  }
+  return changing;
 }
 
 // Radar page uses the same proven RGB565 strip transport as the horizon.
@@ -2163,6 +2220,8 @@ void updateSmoothSlot(SmoothTarget &slot,const UiTarget *incoming,
       // At most 120 ms of visual prediction, never used for TTC or alerts.
       float ahead=fminf(0.12f,(now-slot.sampleMs)*0.001f);
       float targetX=slot.measuredX+slot.estimatedVx*ahead;
+      // At rest in LOW, smooth measured Y without extrapolating a noisy step.
+      if(cityMode && ui.gpsState==2 && ui.gpsSpeed<=2.0f)slot.estimatedVy=0;
       float targetY=slot.measuredY+slot.estimatedVy*ahead;
       slot.value.x+=alpha*(targetX-slot.value.x);
       slot.value.y+=alpha*(targetY-slot.value.y);
@@ -2273,6 +2332,7 @@ bool displayTarget(const SmoothTarget &slot,const UiTarget &raw,bool main,UiTarg
   if(!slot.active)return false;
   out=slot.value;
   if(!cityMode){
+    if(cityHold && !modeConfirmed)return false;
     if(slot.interrupted){out.valid=1;out.risk=RISK_OUTLINE;out.ttc=-1;}
     return modeConfirmed || (linkOk && millis()-lastFrameMs<350);
   }
@@ -3169,6 +3229,14 @@ bool settingsSynced[SESSION_KEY+1]={};
 float pendingSetting=0;
 unsigned long settingsSyncStartedMs=0,settingsLastSyncRequestMs=0;
 const uint8_t CMD_SETTINGS_SET=0x50,CMD_SETTINGS_GET=0x51,CMD_SETTINGS_RESET=0x52;
+const uint8_t CMD_READ_CURRENT=0x60;
+const uint8_t REPLY_ADC_MV=0x61;
+const unsigned long CURRENT_POLL_MS=500;
+unsigned long currentRequestMs=0;
+bool currentPending=false,currentPolling=false;
+int currentCentiA=-1;
+int adcMv=-1;
+bool adcPending=false;
 const int EXP_LEFT=68,EXP_WIDTH=330,EXP_TOP=122,EXP_STEP=78,EXP_HEIGHT=68;
 const int TEST_LEFT=105,TEST_WIDTH=256,TEST_TOP=285,TEST_HEIGHT=49;
 bool confirmTest=false;
@@ -3236,8 +3304,19 @@ void settingReply(const uint8_t *packet){
   if(packet[0]!=0xD4 || packet[1]!=0x4D ||
      crc!=((uint16_t)packet[7]|((uint16_t)packet[8]<<8)))return;
   const uint8_t key=packet[2];
-  if(key<1||key>SESSION_KEY)return;
   float value;memcpy(&value,packet+3,4);
+  if(key==CMD_READ_CURRENT || key==REPLY_ADC_MV){
+    if(millis()-currentRequestMs>=350 || !settingsMenu || settingsPage!=5)return;
+    if(key==CMD_READ_CURRENT && currentPending){
+      currentPending=false;
+      currentCentiA=isfinite(value) && value>=0 && value<=5.0f ? (int)(value*100+0.5f) : -1;
+    }else if(key==REPLY_ADC_MV && adcPending){
+      adcPending=false;
+      adcMv=isfinite(value) && value>=0 && value<=5000 ? (int)(value+0.5f) : -1;
+    }
+    return;
+  }
+  if(key<1||key>SESSION_KEY)return;
   if(!isfinite(value))return;
   if(key>SETTING_SENSITIVITY && (!linkOk || needModeSync || millis()-lastFrameMs>=350))return;
   if(key>SETTING_SENSITIVITY && key<=LAST_SETTING && value!=0 && value!=1)return;
@@ -3944,11 +4023,33 @@ void menuCentered(int y,const char *s,uint16_t color,int spacing=17){
   const int width=(int)strlen(s)*6*size;
   menuSmoothText((466-width)/2,y,s,color,spacing);
 }
+// CO5300: composite both edges and the fill together. Reuse the road strip
+// while the full-screen menu owns the display. Align even the odd origins.
+void drawMenuPanel(int x,int y,int w,int h,uint16_t bg,uint16_t edge){
+  const int left=x&1,top=y&1;
+  const int width=(left+w+1)&~1,height=(top+h+1)&~1;
+  const int r=12;
+  for(int sy=0;sy<height;sy+=RADAR_STRIP_H){
+    const int rows=min(RADAR_STRIP_H,height-sy);
+    for(int j=0;j<rows;j++){
+      const int row=sy+j-top;
+      const int dy=max(0,r-min(row,h-1-row));
+      int outer=0,inner=1;
+      while(outer<r && (r-outer)*(r-outer)+dy*dy>r*r)outer++;
+      while(inner<r && (r-inner)*(r-inner)+dy*dy>(r-1)*(r-1))inner++;
+      if(dy>=r)inner=w;
+      for(int i=0;i<width;i++){
+        const int col=i-left,dist=min(col,w-1-col);
+        radarStrip[j*width+i]=(dy>r || dist<outer)?RGB565_BLACK:dist<inner?edge:bg;
+      }
+    }
+    gfx->draw16bitRGBBitmap(x-left,y-top+sy,radarStrip,width,rows);
+  }
+}
 void menuRow(uint8_t key,int y,const char *label,bool toggle=false){
   const int x=92,w=282,h=86;
   const uint16_t bg=RGB565(13,26,36);
-  gfx->fillRoundRect(x,y,w,h,12,bg);
-  gfx->drawRoundRect(x,y,w,h,12,RGB565(44,75,91));
+  drawMenuPanel(x,y,w,h,bg,RGB565(44,75,91));
   menuGlyphBg=bg;
   menuCentered(y+7,label,RGB565_WHITE,17);
   char v[20];
@@ -5429,13 +5530,54 @@ void drawMenuButtonBitmap(int x,int y,int w,int h,const uint16_t *src){
   gfx->draw16bitRGBBitmap(x,y,buttonPixels,w,h);
 }
 
+// Total supply current, independent of radar power and inferred heater state.
+void updateDiagnosticCurrent(bool redraw){
+  static int painted=-2;
+  static int paintedMv=-2;
+  const unsigned long now=millis();
+  const bool online=linkOk && now-lastFrameMs<350;
+  const unsigned long age=now-currentRequestMs;
+  const bool expired=!online || age>=CURRENT_POLL_MS+350;
+  if(expired || (currentPending && age>=350)){
+    currentPending=false;
+    currentCentiA=-1;
+  }
+  if(expired || (adcPending && age>=350)){
+    adcPending=false;
+    adcMv=-1;
+  }
+  if(online && (!currentPolling || age>=CURRENT_POLL_MS)){
+    currentRequestMs=now;
+    currentPending=adcPending=true;
+    sendCmd(CMD_READ_CURRENT);
+  }
+  currentPolling=online;
+  if(redraw || paintedMv!=adcMv){
+    paintedMv=adcMv;
+    char volts[16]="   -   ";
+    if(adcMv>=0)snprintf(volts,sizeof(volts),"%4d mV",adcMv);
+    menuSmoothText(311,240,volts,RGB565_WHITE,13);
+  }
+  if(!redraw && painted==currentCentiA)return;
+  painted=currentCentiA;
+  // Fixed-width opaque glyphs replace the previous value without a clear.
+  char value[16]="  -   ";
+  if(painted>=0)snprintf(value,sizeof(value),"%d.%02d A",painted/100,painted%100);
+  menuSmoothText(167,240,value,RGB565_WHITE,13);
+}
+
 // Update only the diagnostic measurement panel; never clear the whole menu.
 // This prevents the 5 Hz full-screen flash while preserving navigation buttons.
 void drawDiagnosticMeasurements(){
   const uint16_t black=RGB565_BLACK;
-  gfx->fillRect(32,239,402,95,black);
+  gfx->fillRect(32,260,402,74,black);
   menuGlyphBg=black;
-  menuCentered(255,"DISTANCE +/-2 DEG",RGB565(145,185,215),13);
+  if(settingsMenuDirty){
+    menuSmoothText(71,240,"CURRENT",RGB565_WHITE,13);
+    menuSmoothText(263,240,"ADC",RGB565_WHITE,13);
+    updateDiagnosticCurrent(true);
+  }
+  menuCentered(262,"DISTANCE +/-2 DEG",RGB565(145,185,215),13);
   char b[48];
   if(linkOk && ui.radarPower && ui.diagValid){
     const float dist=hypotf(ui.diagX,ui.diagY);
@@ -5451,8 +5593,9 @@ void drawDiagnosticMeasurements(){
 // The check mark is the WROOM preference. The badge shows session eligibility.
 const char *experimentBadge(uint8_t key){
   if(settingsAwaiting && settingsPendingKey==key)return "WAIT";
-  if(!sessionKnown() || !settingsSynced[key])return "----";
+  if(!settingsSynced[key] || needModeSync || !linkOk || millis()-lastFrameMs>=350)return "----";
   if(!settingsValues[key])return "OFF";
+  if(!sessionKnown())return "----";
   if(!sessionLive())return "SAVED";
   if(!modeConfirmed)return "WAIT";
   if(key==11)return "ARMED";
@@ -5469,13 +5612,14 @@ void drawExperimental(){
   for(int i=0;i<2;i++){
     const int y=EXP_TOP+EXP_STEP*i;
     const uint8_t k=firstExperiment()+i;
-    const bool checked=sessionKnown() && settingsSynced[k] && settingsValues[k]==1;
+    const bool known=settingsSynced[k] && !needModeSync && linkOk && millis()-lastFrameMs<350;
+    const bool checked=known && settingsValues[k]==1;
     const char *badge=experimentBadge(k);
     const uint16_t ink=badge[0]=='L' && badge[1]=='I'?accent:badge[0]=='W'?RGB565_YELLOW:dim;
     menuGlyphBg=checked?RGB565(12,65,66):RGB565(13,26,36);
-    gfx->fillRoundRect(EXP_LEFT,y,EXP_WIDTH,EXP_HEIGHT,12,menuGlyphBg);
-    gfx->drawRoundRect(EXP_LEFT,y,EXP_WIDTH,EXP_HEIGHT,12,checked?accent:RGB565(44,75,91));
+    drawMenuPanel(EXP_LEFT,y,EXP_WIDTH,EXP_HEIGHT,menuGlyphBg,checked?accent:RGB565(44,75,91));
     gfx->drawRoundRect(82,y+17,34,34,6,checked?accent:dim);
+    if(!known)menuSmoothText(93,y+26,"?",dim,12);
     if(checked)for(int j=-1;j<=1;j++){
       gfx->drawLine(89,y+33+j,96,y+40+j,accent);
       gfx->drawLine(96,y+40+j,109,y+26+j,accent);
@@ -5488,8 +5632,7 @@ void drawExperimental(){
   const char *action=waiting?"WAIT WROOM":live?"END TEST":!sessionKnown()?"NO DATA":
     !ready?"PARK + GPS":confirmTest?"CONFIRM TEST":"START TEST";
   menuGlyphBg=live?RGB565(90,43,20):RGB565(13,26,36);
-  gfx->fillRoundRect(TEST_LEFT,TEST_TOP,TEST_WIDTH,TEST_HEIGHT,12,menuGlyphBg);
-  gfx->drawRoundRect(TEST_LEFT,TEST_TOP,TEST_WIDTH,TEST_HEIGHT,12,live?RGB565_YELLOW:dim);
+  drawMenuPanel(TEST_LEFT,TEST_TOP,TEST_WIDTH,TEST_HEIGHT,menuGlyphBg,live?RGB565_YELLOW:dim);
   menuCentered(TEST_TOP+13,action,live || confirmTest?RGB565_YELLOW:accent,17);
   menuGlyphBg=RGB565_BLACK;
   gfx->fillRect(69,341,328,20,RGB565_BLACK);
@@ -5533,8 +5676,7 @@ void drawSettingsMenu(){
                           settingsValues[SETTING_SENSITIVITY]==sensitivityChoices[i];
       const uint16_t accent=RGB565(80,240,200);
       menuGlyphBg=selected?RGB565(12,65,66):RGB565(13,26,36);
-      gfx->fillRoundRect(92,y,282,SENS_HEIGHT,12,menuGlyphBg);
-      gfx->drawRoundRect(92,y,282,SENS_HEIGHT,12,selected?accent:RGB565(44,75,91));
+      drawMenuPanel(92,y,282,SENS_HEIGHT,menuGlyphBg,selected?accent:RGB565(44,75,91));
       if(selected)gfx->fillCircle(120,y+29,6,accent);
       menuCentered(y+17,labels[i],selected?accent:RGB565_WHITE,17);
       menuGlyphBg=RGB565_BLACK;
@@ -6392,6 +6534,7 @@ bool sampleAttitudeReference(bool updateReference, bool updateGyroBias){
     attitudeReferenceSaved=true;
     attitudeCalibrated=true;
     attitudeRoll=attitudePitch=0;
+    horizonInitialized=false;
     displayRoll=displayPitch=0;
     lastDisplaySmoothUs=micros();
     lastFusionUs=0;
@@ -6451,6 +6594,8 @@ void drawRenaultSplash(){
 void setup(){
   // USB CDC can remain available for debugging; UART link uses hardware UART0 pins 43/44.
   Serial.begin(115200);
+  // Four UiFrames + DriveInfo packets and all 17 GET replies during drawing.
+  Serial0.setRxBufferSize(1024);
   Serial0.begin(LINK_BAUD,SERIAL_8N1,44,43);
 
   Wire.begin(IIC_SDA,IIC_SCL);
@@ -6526,11 +6671,15 @@ void loop(){
   // 5 Hz: update only the measurement rectangle, not the whole screen.
   // If another event needs a full menu draw, let drawFrame handle it first.
   if(settingsMenu && settingsPage==5 && !settingsMenuDirty){
+    updateDiagnosticCurrent(false);
     static unsigned long lastDiagRefresh=0;
     if(millis()-lastDiagRefresh>=200){
       lastDiagRefresh=millis();
       drawDiagnosticMeasurements();
     }
+  }else if(currentPolling && (!settingsMenu || settingsPage!=5)){
+    currentPolling=currentPending=adcPending=false;
+    currentCentiA=adcMv=-1;
   }
   if(settingsMenu && settingsPage>SENSITIVITY_PAGE){
     if(settingsSynced[SESSION_KEY] && millis()-sessionReplyMs>=4500){

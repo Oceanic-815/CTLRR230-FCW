@@ -86,7 +86,7 @@
 #define MCP_INT_PIN 36
 
 const bool RADAR_POWER_ACTIVE_HIGH = true;
-const bool AUDIO_ACTIVE_HIGH = true;
+const bool AUDIO_ACTIVE_HIGH = false;
 
 // ---------------- ACS712 heater monitor ----------------
 // ACS712-05B, 185 mV/A, powered from 5 V. OUT -> 10k -> GPIO39,
@@ -107,6 +107,7 @@ const unsigned long HEATER_SAMPLE_INTERVAL_MS = 50;
 uint8_t heaterStatus = 2;
 float heaterCurrentA = 0.0f;
 float heaterCurrentFilteredA = NAN;
+float diagnosticAdcMv=NAN;
 unsigned long heaterCandidateSinceMs = 0;
 uint8_t heaterCandidate = 2;
 unsigned long lastHeaterSampleMs = 0;
@@ -238,13 +239,34 @@ const uint8_t PROTOCOL_VERSION=1;
 const uint8_t CMD_MAGIC1=0xC3, CMD_MAGIC2=0x3C;
 bool radarPowerOn=true;
 
+// Average four existing 50 ms samples for the meter only. Keep the actual
+// pin voltage visible even when the heater model rejects the inferred amps.
+void sampleDiagnosticAdc(float mv,bool gap){
+  static float samples[4]={};
+  static uint8_t count=0,pos=0;
+  if(gap)count=pos=0;
+  if(mv<100 || mv>3250 || !isfinite(mv)){
+    count=pos=0;
+    diagnosticAdcMv=mv;
+    return;
+  }
+  samples[pos]=mv;
+  pos=(pos+1)%4;
+  if(count<4)count++;
+  float sum=0;
+  for(uint8_t i=0;i<count;i++)sum+=samples[i];
+  diagnosticAdcMv=sum/count;
+}
+
 void updateHeaterCurrent(){
   const unsigned long now=millis();
   if(now-lastHeaterSampleMs<HEATER_SAMPLE_INTERVAL_MS)return;
+  const bool gap=now-lastHeaterSampleMs>=3*HEATER_SAMPLE_INTERVAL_MS;
   lastHeaterSampleMs=now;
 
   // ADC voltage -> original ACS712 output voltage -> total supply current.
   const float adcMv=(float)analogReadMilliVolts(HEATER_CURRENT_ADC_PIN);
+  sampleDiagnosticAdc(adcMv,gap);
   if(adcMv<100.0f || adcMv>3250.0f){
     heaterStatus=2;
     heaterCandidate=2;
@@ -302,8 +324,16 @@ bool experimentOn(uint8_t key){
   return sessionActive && key>=EXP_PASS && key<=EXP_HOLD && preferences[key-EXP_PASS];
 }
 bool cityEnabled(){return sensitivity==SENS_LOW && experimentOn(EXP_CITY);}
+bool audioRecheck=false;
+struct NormalAudio {
+  uint8_t slot=255,id=255;
+  bool warn1=false,warn2=false;
+  unsigned long seen=0;
+};
+NormalAudio normalAudio;
 void stopExperiments();
 void resetCity();
+void driveAudio(bool w1,bool w2);
 void sendSettingReply(uint8_t key);
 const float MAX_CAN_X_M=16383.0f*0.015625f;
 const float HIGH_YELLOW_SEC=8.0f, HIGH_RED_SEC=4.0f;
@@ -669,6 +699,7 @@ const unsigned long CLASS_MIN_MS=80;
 const unsigned long CLASS_GAP_MS=TARGET_TIMEOUT_MS;
 
 void loseTrack(uint8_t i){
+  if(normalAudio.slot==i)normalAudio=NormalAudio();
   if(classes[i].id!=255 && classes[i].id==stableTargetId)stableTargetId=255;
   classes[i]=ClassTrack();
   discardPair(i);
@@ -1067,9 +1098,12 @@ uint8_t riskFor(const RadarTarget &t,bool tv,float ttc){
 }
 
 void setRadarPower(bool on){
+  const bool restarting=on && !radarPowerOn;
   radarPowerOn=on;
+  if(!on)driveAudio(false,false); // release both pins before cutting radar power
+  // The CAN receiver can still see frames while power is commanded off.
+  if(!on || restarting){clearRadarTargets();radarSeen=false;radarWorking=false;}
   digitalWrite(RADAR_POWER_PIN,(on==RADAR_POWER_ACTIVE_HIGH)?HIGH:LOW);
-  if(!on){clearRadarTargets();radarSeen=false;radarWorking=false;}
 }
 
 uint16_t laneYawCrc16(const uint8_t *data,size_t len){
@@ -1088,6 +1122,8 @@ uint16_t laneYawCrc16(const uint8_t *data,size_t len){
 // 3 dynamic corridor; 4/5 warning output enable; 6/7 TTC thresholds.
 Preferences laneSettingsPrefs;
 const uint8_t CMD_SETTINGS_SET=0x50, CMD_SETTINGS_GET=0x51, CMD_SETTINGS_RESET=0x52;
+const uint8_t CMD_READ_CURRENT=0x60; // read-only diagnostic, not an NVS key
+const uint8_t REPLY_ADC_MV=0x61;
 float settingValue(uint8_t key){
   if(key>=EXP_PASS && key<=EXP_HOLD)return preferences[key-EXP_PASS]?1.0f:0.0f;
   switch(key){
@@ -1127,7 +1163,7 @@ bool assignSetting(uint8_t key,float value){
     case 9: if(value<0.1f||value>3.0f)return false;WARNING_OTHER_ANGLE_DEG=value;break;
     case SETTING_SENSITIVITY:
       if(!validSensitivity(value))return false;
-      if(cityEnabled() && value!=(float)SENS_LOW)resetCity();
+      if(value!=(float)sensitivity)resetCity();
       sensitivity=(Sensitivity)(uint8_t)value;
       return true;
     default:return false;
@@ -1184,6 +1220,7 @@ bool setSession(float token){
      token!=sessionStatus())return false;
   rotateGrant();
   sessionActive=true;
+  audioRecheck=true;
   resetPassByTracks();
   return true;
 }
@@ -1291,14 +1328,16 @@ void loadLaneSettings(){
   resetPending=intent!=0;
   if(intent==1)resetLaneSettings();
 }
-void sendSettingReply(uint8_t key){
-  const float value=key==SESSION_KEY?sessionStatus():settingValue(key);
+void sendFloatReply(uint8_t key,float value){
   if(!isfinite(value))return;
   uint8_t packet[9]={0xD4,0x4D,key};
   memcpy(packet+3,&value,4);
   const uint16_t crc=laneYawCrc16(packet+2,5);
   packet[7]=(uint8_t)crc;packet[8]=(uint8_t)(crc>>8);
   DisplaySerial.write(packet,sizeof(packet));
+}
+void sendSettingReply(uint8_t key){
+  sendFloatReply(key,key==SESSION_KEY?sessionStatus():settingValue(key));
 }
 void readStoredSettings(){
   factoryValues();
@@ -1347,6 +1386,13 @@ void processDisplayCommands(){
       cmd=b;
       if(cmd==CMD_LANE_YAW){yawPos=1;state=3;}
       else if(cmd==CMD_SETTINGS_SET){settingPos=0;state=4;}
+      else if(cmd==CMD_READ_CURRENT){
+        state=0;
+        // The filter becomes NaN on ADC failure; heaterCurrentA retains the old value.
+        const bool fresh=now-lastHeaterSampleMs<3*HEATER_SAMPLE_INTERVAL_MS;
+        sendFloatReply(cmd,fresh && isfinite(heaterCurrentFilteredA)?heaterCurrentFilteredA:-1.0f);
+        sendFloatReply(REPLY_ADC_MV,fresh && isfinite(diagnosticAdcMv)?diagnosticAdcMv:-1.0f);
+      }
       else if(cmd==CMD_SETTINGS_GET || cmd==CMD_SETTINGS_RESET){
         state=0;
         // RESET always disarms and restores preferences. No GPS grant needed.
@@ -1412,7 +1458,8 @@ struct CityTrace {
   unsigned long seen=0,window=0,candidateSince=0;
   float x=0,y=0,vx=0,vy=0,anchor=0,notified=0,seconds=-1;
   uint8_t counter=255,hits=0,action=0;
-  bool closing=false;
+  bool closing=false,opening=false;
+  float proximityX=0;
 };
 // Indexed by radar ID, never by display position.
 CityTrace cityTracks[255];
@@ -1423,7 +1470,10 @@ bool cityPulse=false;
 void forgetCity(uint8_t id){
   if(id==255)return;
   cityTracks[id]=CityTrace();
-  if(pulseOwner==id){pulseOwner=255;cityPulse=false;}
+  if(pulseOwner==id){
+    if(cityPulse)audioRecheck=radarPowerOn;
+    pulseOwner=255;cityPulse=false;pulseStart=0;
+  }
 }
 
 void sampleCity(const RadarTarget &m,CityTrace &c,unsigned long now,bool primary){
@@ -1450,8 +1500,25 @@ void sampleCity(const RadarTarget &m,CityTrace &c,unsigned long now,bool primary
   if(!primary){c.hits=0;c.action=0;return;}
   const float limit=c.notified>0?c.notified-PROXIMITY_REPEAT_STEP_M:PROXIMITY_DISTANCE_M;
   const uint8_t action=m.x<=limit?1:(c.notified>0 && m.x>=PROXIMITY_REARM_DISTANCE_M?2:0);
-  if(!action || action!=c.action){c.hits=0;c.action=action;c.candidateSince=m.lastMs;}
+  if(!action || action!=c.action){
+    c.hits=0;c.action=action;c.candidateSince=m.lastMs;
+    c.proximityX=m.x;c.opening=false;
+  }
   if(!action)return;
+  // Proximity only. A new ID already inside the zone can be moving away.
+  // Keep the last notification intact until a fresh approach or rearm.
+  if(action==1){
+    if(!c.opening){
+      if(m.x<c.proximityX)c.proximityX=m.x;
+      if(m.vx>0 || m.x-c.proximityX>=0.03125f)c.opening=true;
+    }
+    if(c.opening){
+      c.hits=0;
+      if(m.x>c.proximityX)c.proximityX=m.x;
+      if(m.vx>0 || c.proximityX-m.x<0.03125f)return;
+      c.opening=false;c.proximityX=m.x;c.candidateSince=m.lastMs;
+    }
+  }
   if(c.hits<3)c.hits++;
   if(c.hits<3 || m.lastMs-c.candidateSince<CITY_CONFIRM_MS)return;
   c.hits=0;c.action=0;
@@ -1501,14 +1568,17 @@ bool cityAudio(bool eligible,const RadarTarget &m,bool &w1,bool &w2,uint8_t &mai
 }
 
 void driveAudio(bool w1,bool w2){
+  if(!radarPowerOn)w1=w2=false;
   digitalWrite(AUDIO_WARN1_PIN,((w1 && warning1Enabled)==AUDIO_ACTIVE_HIGH)?HIGH:LOW);
   digitalWrite(AUDIO_WARN2_PIN,((w2 && warning2Enabled)==AUDIO_ACTIVE_HIGH)?HIGH:LOW);
 }
 
 void resetCity(){
+  normalAudio=NormalAudio();
   if(cityPulse)driveAudio(false,false);
   for(auto &c:cityTracks)c=CityTrace();
   cityPulse=false;pulseStart=0;pulseOwner=255;
+  audioRecheck=radarPowerOn;
 }
 
 // Experimental icon hints in the valid byte, bit 0 still denotes a valid target.
@@ -1540,13 +1610,47 @@ bool pedestrianRequest(){
   return false;
 }
 
+void normalWarnings(const RadarTarget &m,bool tv,float ttc,bool &w1,bool &w2){
+  const unsigned long now=millis();
+  const unsigned long a=now-m.partMs[0], b=now-m.partMs[1];
+  const bool freshPair=canOk && radarSeen && !radarBlocked && m.valid && m.measured &&
+      m.gotP1 && m.gotP2 && m.exstProb>=MIN_EXIST_PROB_PERCENT && isfinite(m.vx) &&
+      a<=TARGET_TIMEOUT_MS && b<=TARGET_TIMEOUT_MS && (a>b?a-b:b-a)<=PAIR_WINDOW_MS;
+  const bool freshGps=gpsHasFix() && gpsSpeedValid && isfinite(gpsSpeedKmh) && gpsSpeedKmh>=0 &&
+      gps.speed.isValid() && gps.speed.age()<GPS_SPEED_TIMEOUT_MS &&
+      gps.location.isValid() && gps.location.age()<GPS_DATA_TIMEOUT_MS &&
+      now-lastGpsValidSpeedMs<=GPS_SPEED_TIMEOUT_MS;
+  if(!freshPair || !freshGps || !tv){
+    normalAudio=NormalAudio();
+    // Measured VX works on the first complete pair, even below the GPS
+    // speed gate. Never infer separation from missing samples or TTC=-1.
+    if(freshPair && freshGps && -m.vx<=TTC_MIN_CLOSING_SPEED_MS)return;
+    // Unknown inputs or real closing outside the TTC speed range.
+    // Preserve a more urgent TTC request if the cached GPS still allows it.
+    w2=w2 || m.x<WARN2_DIST_M;
+    w1=!w2 && (w1 || m.x<WARN1_DIST_M);
+    return;
+  }
+  // Exit-only margin for the same live track. Never delay escalation.
+  const float releaseSec=0.2f;
+  if(normalAudio.slot==m.slot && normalAudio.id==m.objId &&
+     now-normalAudio.seen<=TARGET_TIMEOUT_MS){
+    if(normalAudio.warn2 && warning2Enabled &&
+       ttc<WARN2_TTC_SEC+releaseSec && ttc<WARN1_TTC_SEC)w2=true;
+    w1=!w2 && (w1 || (normalAudio.warn1 && ttc<WARN1_TTC_SEC+releaseSec));
+  }
+  normalAudio={m.slot,m.objId,w1 && warning1Enabled,w2 && warning2Enabled,m.lastMs};
+}
+
 uint8_t updateWarnings(bool hasMain,const RadarTarget &m){
   bool w1=false,w2=false,pulse=false;
   const bool eligible=hasMain && radarPowerOn && inWarningSector(m);
+  if(!eligible || sensitivity!=SENS_NORMAL)normalAudio=NormalAudio();
   if(eligible){
     float ttc;bool tv=calcTtc(m,ttc);
     if(tv){w2=ttc<WARN2_TTC_SEC;w1=!w2&&ttc<WARN1_TTC_SEC;}
-    else if(!cityEnabled())
+    if(sensitivity==SENS_NORMAL)normalWarnings(m,tv,ttc,w1,w2);
+    else if(!tv && !cityEnabled())
     {w2=m.x<WARN2_DIST_M;w1=!w2&&m.x<WARN1_DIST_M;}
   }
   uint8_t mainRisk=w2?RISK_RED:(w1?RISK_YELLOW:RISK_GREEN);
@@ -1630,9 +1734,15 @@ bool findDiagnosticTarget(RadarTarget &best,uint8_t &count){
 
 void sendUiFrame(){
   static unsigned long last=0;
-  if(millis()-last<33)return;last=millis();
+  const bool due=millis()-last>=33;
+  if(!due && !audioRecheck)return;
+  audioRecheck=false;
+  if(due)last=millis();
 
   RadarTarget mainT;bool hasMain=radarPowerOn&&radarSeen&&getBestFrontTarget(mainT);
+  // A mode/session change must not leave the previous GPIO levels latched
+  // until the next display frame. Do not send an extra UART packet.
+  if(!due){updateWarnings(hasMain,mainT);return;}
   RadarTarget sec[MAX_SECONDARY_TARGETS];uint8_t n=collectSecondary(hasMain?&mainT:nullptr,sec);
   const uint8_t warning=updateWarnings(hasMain,mainT);
 
@@ -1741,9 +1851,8 @@ void setup(){
   analogSetPinAttenuation(HEATER_CURRENT_ADC_PIN,ADC_11db);
   pinMode(STATUS_LED_PIN,OUTPUT);digitalWrite(STATUS_LED_PIN,LOW);
   pinMode(RADAR_POWER_PIN,OUTPUT);pinMode(AUDIO_WARN1_PIN,OUTPUT);pinMode(AUDIO_WARN2_PIN,OUTPUT);
+  driveAudio(false,false);
   setRadarPower(true);
-  digitalWrite(AUDIO_WARN1_PIN,AUDIO_ACTIVE_HIGH?LOW:HIGH);
-  digitalWrite(AUDIO_WARN2_PIN,AUDIO_ACTIVE_HIGH?LOW:HIGH);
 
   GPSSerial.begin(GPS_BAUD,SERIAL_8N1,GPS_RX_PIN,GPS_TX_PIN);
   configureGps5Hz();
