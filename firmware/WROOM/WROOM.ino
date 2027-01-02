@@ -1,4 +1,4 @@
-// v12.7 TARGET TRACKING
+// v12.8 ADAPTIVE TARGET TRACKING
 /* MATCHED PAIR v12.3 INDEPENDENT_SECTORS | WROOM v12.3 + DISPLAY v12.3.
    Runtime settings stored in WROOM NVS; UART commands CRC16 with acknowledgements.
    Original UiFrame remains binary-compatible. Prototype; not a certified FCW.
@@ -175,7 +175,6 @@ const uint8_t MAX_SECONDARY_TARGETS = 6;
 const float SECONDARY_MAX_ANGLE_DEG = 20.0f;
 const float SECONDARY_MAX_ABS_Y_M = 8.0f;
 const float SECONDARY_MIN_DIST_M = 10.0f;
-const float SECONDARY_MAX_DIST_M = 220.0f;
 const float SECONDARY_MIN_EXIST_PROB = 70.0f;
 const float SECONDARY_MIN_ABS_SPEED_KMH = 10.0f;
 const float SECONDARY_MAX_ABS_SPEED_KMH = 220.0f;
@@ -313,18 +312,48 @@ bool displayHeartbeatSeen=false;
 enum GpsState : uint8_t { GPS_OFF=0, GPS_NO_FIX=1, GPS_FIX=2 };
 enum Risk : uint8_t { RISK_GREEN=0, RISK_YELLOW=1, RISK_RED=2, RISK_OUTLINE=3 };
 
-const uint8_t SETTING_SENSITIVITY=10, LAST_SETTING=16, SESSION_KEY=17;
+const uint8_t SETTING_SENSITIVITY=10, LAST_SETTING=19, SESSION_KEY=17;
 enum Sensitivity : uint8_t { SENS_NORMAL=0, SENS_HIGH=1, SENS_LOW=2 };
 Sensitivity sensitivity=SENS_NORMAL;
-// s11..s16 are preferences. A positive session grant exists in RAM only.
-enum Experiment : uint8_t { EXP_PASS=11, EXP_CITY, EXP_PED_ICON, EXP_PED_WARN, EXP_TRUCK, EXP_HOLD };
-bool preferences[6]={true,false,false,false,true,true};
+// s11..s16 and s18..s19. Index 6 is reserved, never persisted as s17.
+enum Experiment : uint8_t { EXP_PASS=11, EXP_CITY, EXP_PED_ICON, EXP_PED_WARN, EXP_TRUCK, EXP_HOLD,
+                            EXP_MAIN=18, EXP_ADAPT };
+bool preferences[9]={true,false,false,false,true,true,false,false,false};
 bool sessionActive=false;
-bool experimentOn(uint8_t key){
-  return sessionActive && key>=EXP_PASS && key<=EXP_HOLD && preferences[key-EXP_PASS];
+bool visualOnly=false;
+bool experimentKey(uint8_t key){
+  return (key>=EXP_PASS && key<=EXP_HOLD) || key==EXP_MAIN || key==EXP_ADAPT;
 }
-bool cityEnabled(){return sensitivity==SENS_LOW && experimentOn(EXP_CITY);}
+// Shared setting codes and profile values on both boards. Compatibility
+// grants neither a session nor permission to bypass sensor/FCW checks.
+bool experimentFits(uint8_t key,uint8_t mode){
+  if(mode>2)return false;
+  switch(key){
+    case 11:case 15:case 16:return true;
+    case 12:return mode==2;             // CITY MODE: LOW
+    case 13:case 14:return mode==1;     // PED ICON, PED WARN: HIGH
+    case 18:case 19:return mode!=2;     // MAIN HOLD, ADAPT HOLD
+    default:return false;
+  }
+}
+bool experimentOn(uint8_t key){
+  if(visualOnly && (key==EXP_PASS || key==EXP_CITY || key==EXP_PED_WARN))return false;
+  return sessionActive && experimentFits(key,sensitivity) && preferences[key-EXP_PASS];
+}
+// A single visual owner. Never feed this state back into stableTargetId.
+struct VisualHold {
+  unsigned long seen=0,outsideSince=0;
+  float initialExcess=0;
+  uint8_t slot=255,id=255,counter=255,motion=0;
+  bool outside=false,advanced=false;
+  uint8_t previousStep=0,outwardSteps=0;
+};
+VisualHold visualHold;
+bool cityEnabled(){return experimentOn(EXP_CITY);}
 bool audioRecheck=false;
+bool cityPulse=false;
+uint8_t soundTestKey=0,activeSoundKey=0;
+unsigned long soundTestStart=0;
 struct NormalAudio {
   uint8_t slot=255,id=255;
   bool warn1=false,warn2=false;
@@ -699,10 +728,58 @@ const unsigned long CLASS_MIN_MS=80;
 const unsigned long CLASS_GAP_MS=TARGET_TIMEOUT_MS;
 
 void loseTrack(uint8_t i){
+  if(visualHold.slot==i)visualHold=VisualHold();
   if(normalAudio.slot==i)normalAudio=NormalAudio();
   if(classes[i].id!=255 && classes[i].id==stableTargetId)stableTargetId=255;
   classes[i]=ClassTrack();
   discardPair(i);
+}
+
+// Hold margins replace the stock 0.15 m, after lane asymmetry.
+float visualMargin(float x,bool oncoming){
+  if(!experimentOn(EXP_ADAPT) || x>=200.0f)return oncoming?0.30f:0.50f;
+  if(x<=50.0f)return TRACKED_CORRIDOR_MARGIN_M;
+  if(oncoming)return 0.15f+(x-50.0f)*0.001f;
+  if(x<=100.0f)return 0.15f+(x-50.0f)*(0.12f/50.0f);
+  if(x<=150.0f)return 0.27f+(x-100.0f)*(0.11f/50.0f);
+  return 0.38f+(x-150.0f)*(0.12f/50.0f);
+}
+
+bool withinVisualHold(const RadarTarget &t,unsigned long now){
+  if(!isfinite(t.x) || !isfinite(t.y) || !isfinite(t.vx) || !isfinite(t.vy) ||
+     now-t.lastMs>TARGET_TIMEOUT_MS)return false;
+  const float y=t.y-laneCenterY(t.x);
+  if(!isfinite(y))return false;
+  const bool oncoming=y*LANE_ONCOMING_SIDE_SIGN>0;
+  const float angle=oncoming?LANE_ONCOMING_ANGLE_DEG:LANE_OTHER_ANGLE_DEG;
+  if(fabsf(atan2f(y,t.x)*57.29578f)>angle+LANE_TRACKED_EXTRA_ANGLE_DEG)return false;
+  float width=min(CORRIDOR_BASE_HALF_WIDTH_M+t.x*CORRIDOR_GROW_PER_M,CORRIDOR_MAX_HALF_WIDTH_M);
+  if(oncoming)width*=LANE_ONCOMING_WIDTH_RATIO;
+  if(fabsf(y)>width+visualMargin(t.x,oncoming))return false;
+  if(!experimentOn(EXP_MAIN))return true;
+  // Compare fresh observations relative to the moving lane edge. observeClass
+  // has already checked X/Y against the previous VX/VY and rejected jumps.
+  const unsigned long exitMs=400;
+  const float excess=fabsf(y)-(width+TRACKED_CORRIDOR_MARGIN_M);
+  if(excess<=0){visualHold.outside=false;return true;}
+  // The hard limit bounds this excess to 0.35 m. Count directional changes
+  // at radar resolution, never repeated evaluations of the same sample.
+  const uint8_t step=(uint8_t)(excess*64.0f+0.5f);
+  if(visualHold.outside){
+    if(t.lastMs==visualHold.seen)return true;
+    if(step>visualHold.previousStep && visualHold.outwardSteps<2)visualHold.outwardSteps++;
+    if(step<visualHold.previousStep)visualHold.outwardSteps=0;
+    visualHold.previousStep=step;
+    if(t.lastMs-visualHold.outsideSince<exitMs)return true;
+    const float growth=excess-visualHold.initialExcess;
+    if(visualHold.outwardSteps>=2 && (growth>0.015625f || (growth>0 && y*t.vy>0)))return false;
+  }
+  visualHold.outside=true;
+  visualHold.previousStep=step;
+  visualHold.outwardSteps=0;
+  visualHold.initialExcess=excess;
+  visualHold.outsideSince=t.lastMs;
+  return true;
 }
 
 void receiveHalf(uint8_t i,uint8_t part,uint8_t counter,const uint8_t *data){
@@ -715,6 +792,8 @@ void receiveHalf(uint8_t i,uint8_t part,uint8_t counter,const uint8_t *data){
   if(part==2 && s.rejected==counter && now-s.rejectedMs<=PAIR_WINDOW_MS)return;
   const bool first=part==1;
   const bool valid=!first || (data[0]!=255 && (data[2]&0x80));
+  // A second slot claiming this ID invalidates the visual privilege immediately.
+  if(first && valid && visualHold.id==data[0] && visualHold.slot!=i)visualHold=VisualHold();
   const bool change=first && (data[0]!=s.owner || !(data[1]&0x80));
   const uint8_t step=(counter-(first?s.p1:s.p2))&15;
   // Do not reject a new owner based on the previous owner's counter.
@@ -790,6 +869,21 @@ void receiveHalf(uint8_t i,uint8_t part,uint8_t counter,const uint8_t *data){
   t.lastMs=now;
   observePart(i,part,counter);
   s.half=0;
+  // Check every published pair, including intermediate samples in a CAN burst.
+  // observeClass/loseTrack already invalidated jumps in X/Y/VX/VY and new owners.
+  if(visualHold.slot==i){
+    const bool broken=experimentOn(EXP_MAIN) &&
+        (p1!=p2 || p1!=((visualHold.counter+1)&15) || t.motion!=visualHold.motion);
+    if(broken || t.objId!=visualHold.id || !t.valid || !t.measured ||
+       t.exstProb<MIN_EXIST_PROB_PERCENT || t.x<MIN_TARGET_DIST_M || t.x>RADAR_MAX_DIST_M ||
+       now-visualHold.seen>TARGET_TIMEOUT_MS || !withinVisualHold(t,now)){
+      visualHold=VisualHold();
+    }else{
+      visualHold.seen=now;
+      visualHold.counter=p1;
+      visualHold.advanced=true;
+    }
+  }
 }
 
 void rejectHalf(uint8_t i){
@@ -898,7 +992,7 @@ void observePart(uint8_t slot,uint8_t part,uint8_t counter){
 }
 
 bool passByInputsOk(unsigned long now){
-  return radarPowerOn && displayHeartbeatSeen &&
+  return radarPowerOn && canOk && !radarBlocked && displayHeartbeatSeen &&
     now-lastDisplayHeartbeatMs<=DISPLAY_HEARTBEAT_TIMEOUT_MS &&
     laneYawValid && now-passByYawSampleMs<=PASSBY_LINK_MS && uiSequence-yawEcho<=3 &&
     isfinite(laneYawDps) && fabsf(laneYawDps)<=1.5f &&
@@ -1059,8 +1153,7 @@ bool isSecondaryTrafficTarget(const RadarTarget &t){
   if(!gpsHasFix()||!gpsSpeedValid)return false;
   if(!t.gotP1||!t.gotP2||!t.valid||!t.measured)return false;
   if(millis()-t.lastMs>TARGET_TIMEOUT_MS)return false;
-  const float displayLimit=sensitivity==SENS_NORMAL ? SECONDARY_MAX_DIST_M : MAX_CAN_X_M;
-  if(t.x<SECONDARY_MIN_DIST_M||t.x>displayLimit||t.exstProb<SECONDARY_MIN_EXIST_PROB)return false;
+  if(t.x<SECONDARY_MIN_DIST_M||t.x>MAX_CAN_X_M||t.exstProb<SECONDARY_MIN_EXIST_PROB)return false;
   // v12.1: also keep other in-lane vehicles visible as secondary outlines.
   // The selected main target is excluded by collectSecondary() below.
   if(!(t.type==1||t.type==2))return false;
@@ -1100,7 +1193,7 @@ uint8_t riskFor(const RadarTarget &t,bool tv,float ttc){
 void setRadarPower(bool on){
   const bool restarting=on && !radarPowerOn;
   radarPowerOn=on;
-  if(!on)driveAudio(false,false); // release both pins before cutting radar power
+  if(!on){soundTestKey=0;driveAudio(false,false);} // release before cutting radar power
   // The CAN receiver can still see frames while power is commanded off.
   if(!on || restarting){clearRadarTargets();radarSeen=false;radarWorking=false;}
   digitalWrite(RADAR_POWER_PIN,(on==RADAR_POWER_ACTIVE_HIGH)?HIGH:LOW);
@@ -1125,7 +1218,7 @@ const uint8_t CMD_SETTINGS_SET=0x50, CMD_SETTINGS_GET=0x51, CMD_SETTINGS_RESET=0
 const uint8_t CMD_READ_CURRENT=0x60; // read-only diagnostic, not an NVS key
 const uint8_t REPLY_ADC_MV=0x61;
 float settingValue(uint8_t key){
-  if(key>=EXP_PASS && key<=EXP_HOLD)return preferences[key-EXP_PASS]?1.0f:0.0f;
+  if(experimentKey(key))return preferences[key-EXP_PASS]?1.0f:0.0f;
   switch(key){
     case 1:return LANE_ONCOMING_ANGLE_DEG;
     case 2:return LANE_OTHER_ANGLE_DEG;
@@ -1145,7 +1238,7 @@ bool validSensitivity(float value){
 }
 
 bool assignSetting(uint8_t key,float value){
-  if(key>=EXP_PASS && key<=EXP_HOLD){
+  if(experimentKey(key)){
     if(value!=0 && value!=1)return false;
     preferences[key-EXP_PASS]=value==1;
     return true;
@@ -1163,7 +1256,7 @@ bool assignSetting(uint8_t key,float value){
     case 9: if(value<0.1f||value>3.0f)return false;WARNING_OTHER_ANGLE_DEG=value;break;
     case SETTING_SENSITIVITY:
       if(!validSensitivity(value))return false;
-      if(value!=(float)sensitivity)resetCity();
+      if(value!=(float)sensitivity){visualHold=VisualHold();resetCity();}
       sensitivity=(Sensitivity)(uint8_t)value;
       return true;
     default:return false;
@@ -1171,7 +1264,7 @@ bool assignSetting(uint8_t key,float value){
   return true;
 }
 void factoryValues(){
-  for(uint8_t i=0;i<6;i++)preferences[i]=(i==0 || i>=4);
+  for(uint8_t i=0;i<9;i++)preferences[i]=(i==0 || i==4 || i==5);
   LANE_ONCOMING_ANGLE_DEG=0.5f;
   LANE_OTHER_ANGLE_DEG=1.5f;
   laneDynamicEnabled=true;
@@ -1184,9 +1277,10 @@ void factoryValues(){
   sensitivity=SENS_NORMAL;
 }
 
-const float defaults[]={0,0.5f,1.5f,1,1,1,6,3,0.4f,1.0f,0,1,0,0,0,1,1};
+const float defaults[]={0,0.5f,1.5f,1,1,1,6,3,0.4f,1.0f,0,1,0,0,0,1,1,0,0,0};
 bool settingsReady=false,resetPending=false;
-// SET 17 echoes the current stationarity grant. Never stored in NVS.
+// SET 17 echoes the stationarity grant, negated for visual-only sessions.
+// Status bit 23 identifies that scope. Neither scope nor grant is persisted.
 // Integers up to 2^24 are represented exactly by the existing float payload.
 uint32_t sessionNonce=1;
 unsigned long stillSince=0,lastSessionEcho=0,lastStillCheck=0;
@@ -1202,11 +1296,13 @@ bool stoppedForSettings(){
          gpsSpeedKmh>=0 && gpsSpeedKmh<=0.5f;
 }
 float sessionStatus(){
-  return (float)(sessionNonce*8u+(sessionActive?1:0)+(stoppedForSettings()?2:0)+
+  return (float)(sessionNonce*8u+(visualOnly?0x800000u:0)+(sessionActive?1:0)+(stoppedForSettings()?2:0)+
                  ((!settingsReady || resetPending)?4:0));
 }
-void rotateGrant(){sessionNonce=sessionNonce%2097151u+1;}
+void rotateGrant(){sessionNonce=sessionNonce%1048575u+1;}
 void stopExperiments(){
+  visualOnly=false;
+  visualHold=VisualHold();
   rotateGrant();
   if(!sessionActive)return;
   sessionActive=false;
@@ -1217,7 +1313,8 @@ void stopExperiments(){
 bool setSession(float token){
   if(token==0){stopExperiments();return true;}
   if(sessionActive || !settingsReady || resetPending || !stoppedForSettings() ||
-     token!=sessionStatus())return false;
+     fabsf(token)!=sessionStatus())return false;
+  visualOnly=token<0; // negative echo requests visual experiments only
   rotateGrant();
   sessionActive=true;
   audioRecheck=true;
@@ -1226,11 +1323,8 @@ bool setSession(float token){
 }
 void serviceExperiments(){
   const unsigned long now=millis();
-  const bool wasStill=stationary,wasActive=sessionActive;
-  if(!experimentLink()){
-    if(echoSeen && now-lastSessionEcho>=350)echoSeen=false;
-    if(sessionActive)stopExperiments();
-  }
+  const bool wasStill=stationary;
+  if(echoSeen && now-lastSessionEcho>=350)echoSeen=false;
   if(!experimentLink() || !gpsHasFix() || !gpsSpeedValid || !gps.speed.isValid() || !gps.location.isValid() ||
      gps.speed.age()>=600 || gps.location.age()>=600 ||
      !(gpsSpeedKmh>=0 && gpsSpeedKmh<=0.5f)){
@@ -1240,8 +1334,9 @@ void serviceExperiments(){
     stationary=now-stillSince>=2000;
   }
   lastStillCheck=now;
+  // Revoke the old START token, not an already authorized moving test.
   if(wasStill!=stationary)rotateGrant();
-  if(wasStill!=stationary || wasActive!=sessionActive)sendSettingReply(SESSION_KEY);
+  if(wasStill!=stationary)sendSettingReply(SESSION_KEY);
 }
 float checkedRead(const char *name){
   float v=laneSettingsPrefs.getFloat(name,NAN);
@@ -1264,8 +1359,17 @@ bool applySetting(uint8_t key,float value){
   if(key==SESSION_KEY)return setSession(value);
   if(!settingsReady || resetPending || key<1 || key>LAST_SETTING)return false;
   if(key>=EXP_PASS){
-    if(!stoppedForSettings())return false;
-    stopExperiments(); // changed preferences always require a fresh confirmation
+    if(!experimentFits(key,sensitivity) || (value!=0 && value!=1) || !stoppedForSettings())return false;
+    // Never add a warning experiment to a running test without a new START.
+    if(sessionActive && value==1 && settingValue(key)==0 &&
+       (key==EXP_PASS || key==EXP_CITY || key==EXP_PED_WARN))return false;
+    if(value!=settingValue(key)){
+      rotateGrant(); // a pending START cannot authorize a different selection
+      if(key==EXP_MAIN || key==EXP_ADAPT)visualHold=VisualHold();
+      if(key==EXP_PASS)resetPassByTracks();
+      if(key==EXP_CITY)resetCity();
+      audioRecheck=true;
+    }
   }
   const float before=settingValue(key);
   if(!assignSetting(key,value))return false;
@@ -1285,6 +1389,7 @@ bool applySetting(uint8_t key,float value){
 
 void readStoredSettings();
 void resetLaneSettings(){
+  if(soundTestKey){soundTestKey=0;driveAudio(false,false);}
   stopExperiments();
   checkingStill=stationary=false;
   stillSince=lastStillCheck=0;
@@ -1294,6 +1399,7 @@ void resetLaneSettings(){
   if(resetPending && intent!=1)return; // unknown marker, never guess on boot
   const bool lowerUrgentFirst=WARN2_TTC_SEC>=defaults[6];
   for(uint8_t n=1;n<=LAST_SETTING;n++){
+    if(n==SESSION_KEY)continue;
     const uint8_t k=lowerUrgentFirst && (n==6 || n==7)?13-n:n;
     char name[8];snprintf(name,sizeof(name),"s%u",(unsigned)k);
     if(!laneSettingsPrefs.isKey(name))continue; // absent already means factory
@@ -1312,6 +1418,7 @@ void resetLaneSettings(){
   // Verify all stored keys before clearing the durable intent.
   readStoredSettings();
   for(uint8_t k=1;k<=LAST_SETTING;k++){
+    if(k==SESSION_KEY)continue;
     char name[8];snprintf(name,sizeof(name),"s%u",(unsigned)k);
     if(laneSettingsPrefs.isKey(name) && checkedRead(name)!=defaults[k])return;
   }
@@ -1337,11 +1444,13 @@ void sendFloatReply(uint8_t key,float value){
   DisplaySerial.write(packet,sizeof(packet));
 }
 void sendSettingReply(uint8_t key){
+  if(key<1 || key>LAST_SETTING)return;
   sendFloatReply(key,key==SESSION_KEY?sessionStatus():settingValue(key));
 }
 void readStoredSettings(){
   factoryValues();
   for(uint8_t key=1;key<=LAST_SETTING;key++){
+    if(key==SESSION_KEY)continue;
     char name[8];snprintf(name,sizeof(name),"s%u",(unsigned)key);
     if(laneSettingsPrefs.isKey(name)){
       float value=checkedRead(name);
@@ -1368,6 +1477,22 @@ void readStoredSettings(){
 void invalidateYaw(){
   laneYawValid=false;
   resetPassByTracks();
+}
+
+// Only a user SET goes through this path. Boot, GET and RESET never audition.
+void soundSettingChanged(uint8_t key,bool enabled){
+  if(!enabled){
+    if(key==soundTestKey || key==activeSoundKey){
+      soundTestKey=0;
+      driveAudio(false,false);
+    }
+    if(key==4)cityPulse=false;
+  }else if(!soundTestKey && !activeSoundKey && stoppedForSettings()){
+    soundTestStart=millis();
+    soundTestKey=key;
+  }
+  // Evaluate hazards before the first diagnostic LOW, even between UiFrames.
+  audioRecheck=true;
 }
 
 void processDisplayCommands(){
@@ -1397,7 +1522,7 @@ void processDisplayCommands(){
         state=0;
         // RESET always disarms and restores preferences. No GPS grant needed.
         if(cmd==CMD_SETTINGS_RESET)resetLaneSettings();
-        for(uint8_t k=1;k<=SESSION_KEY;k++)sendSettingReply(k);
+        for(uint8_t k=1;k<=LAST_SETTING;k++)sendSettingReply(k);
       }
       else{
         state=0;
@@ -1436,9 +1561,12 @@ void processDisplayCommands(){
         if(laneYawCrc16(payload,sizeof(payload))==received){
           float value;memcpy(&value,settingBuf+1,4);
           const uint8_t key=settingBuf[0];
-          applySetting(key,value);
+          const bool sound=key==4 || key==5;
+          const float before=sound?settingValue(key):0;
+          if(applySetting(key,value) && sound && before!=value)
+            soundSettingChanged(key,value==1);
           sendSettingReply(key); // authoritative even on rejection
-          if(key>=EXP_PASS && key<=EXP_HOLD)sendSettingReply(SESSION_KEY);
+          if(experimentKey(key))sendSettingReply(SESSION_KEY);
         }
         state=0;
       }
@@ -1465,8 +1593,6 @@ struct CityTrace {
 CityTrace cityTracks[255];
 uint8_t pulseOwner=255;
 unsigned long pulseStart=0;
-bool cityPulse=false;
-
 void forgetCity(uint8_t id){
   if(id==255)return;
   cityTracks[id]=CityTrace();
@@ -1569,8 +1695,23 @@ bool cityAudio(bool eligible,const RadarTarget &m,bool &w1,bool &w2,uint8_t &mai
 
 void driveAudio(bool w1,bool w2){
   if(!radarPowerOn)w1=w2=false;
-  digitalWrite(AUDIO_WARN1_PIN,((w1 && warning1Enabled)==AUDIO_ACTIVE_HIGH)?HIGH:LOW);
-  digitalWrite(AUDIO_WARN2_PIN,((w2 && warning2Enabled)==AUDIO_ACTIVE_HIGH)?HIGH:LOW);
+  if(w1 || w2)soundTestKey=0;
+  activeSoundKey=w2 && warning2Enabled?5:w1 && warning1Enabled?4:0;
+  const uint8_t key=activeSoundKey?activeSoundKey:soundTestKey;
+  const int idle=AUDIO_ACTIVE_HIGH?LOW:HIGH,play=AUDIO_ACTIVE_HIGH?HIGH:LOW;
+  // Release the other KEY first, including on WARN2 -> WARN1 transitions.
+  if(key!=4)digitalWrite(AUDIO_WARN1_PIN,idle);
+  if(key!=5)digitalWrite(AUDIO_WARN2_PIN,idle);
+  if(key==4)digitalWrite(AUDIO_WARN1_PIN,play);
+  if(key==5)digitalWrite(AUDIO_WARN2_PIN,play);
+}
+
+void serviceSoundTest(){
+  const unsigned long testMs=300;
+  if(soundTestKey && (millis()-soundTestStart>=testMs || !stoppedForSettings())){
+    soundTestKey=0;
+    driveAudio(false,false); // any real request already cancelled the test
+  }
 }
 
 void resetCity(){
@@ -1597,7 +1738,7 @@ uint8_t uiValidity(const RadarTarget &t){
   if(!sessionActive)return 1;
   const uint8_t type=experimentType(t,experimentOn(EXP_HOLD));
   if(type==2 && experimentOn(EXP_TRUCK))return 3;
-  if(type==3 && sensitivity==SENS_HIGH && experimentOn(EXP_PED_ICON))return 5;
+  if(type==3 && experimentOn(EXP_PED_ICON))return 5;
   return 1;
 }
 bool pedestrianRequest(){
@@ -1732,6 +1873,46 @@ bool findDiagnosticTarget(RadarTarget &best,uint8_t &count){
   return found;
 }
 
+// Only a stock winner can arm the extension. Never modify FCW selection state.
+bool selectVisualMain(bool fcw,RadarTarget &mainT){
+  const unsigned long now=millis();
+  if(!(experimentOn(EXP_MAIN) || experimentOn(EXP_ADAPT)) ||
+     !radarPowerOn || !radarSeen || !canOk || radarBlocked ||
+     (laneDynamicEnabled && (!gpsHasFix() || !gpsSpeedValid || !isfinite(gpsSpeedKmh) || gpsSpeedKmh<0 ||
+     !gps.speed.isValid() || !gps.location.isValid() || gps.speed.age()>=GPS_SPEED_TIMEOUT_MS ||
+     gps.location.age()>=GPS_DATA_TIMEOUT_MS || now-lastGpsValidSpeedMs>GPS_SPEED_TIMEOUT_MS ||
+     (gpsSpeedKmh>=LANE_MIN_SPEED_KMH && (!laneYawValid || !isfinite(laneYawDps) ||
+      now-laneYawRxMs>LANE_YAW_TIMEOUT_MS || now-passByYawSampleMs>LANE_YAW_TIMEOUT_MS))))){
+    visualHold=VisualHold();
+    return fcw;
+  }
+  if(fcw){
+    const bool continuous=visualHold.slot==mainT.slot && visualHold.id==mainT.objId && visualHold.advanced;
+    visualHold=VisualHold();
+    if(!experimentOn(EXP_MAIN) || mainT.partCounter[0]==mainT.partCounter[1]){
+      visualHold.advanced=continuous;
+      visualHold.slot=mainT.slot;
+      visualHold.id=mainT.objId;
+      visualHold.seen=mainT.lastMs;
+      visualHold.counter=mainT.partCounter[0];
+      visualHold.motion=mainT.motion;
+    }
+    return true;
+  }
+  if(visualHold.slot>=40)return false;
+  const RadarTarget &t=targets[visualHold.slot];
+  if((experimentOn(EXP_MAIN) && !visualHold.advanced) ||
+     t.slot!=visualHold.slot || t.objId!=visualHold.id || t.lastMs!=visualHold.seen ||
+     !t.gotP1 || !t.gotP2 || !t.valid || !t.measured || t.exstProb<MIN_EXIST_PROB_PERCENT ||
+     now-t.partMs[0]>TARGET_TIMEOUT_MS || now-t.partMs[1]>TARGET_TIMEOUT_MS ||
+     isConfidentPassBy(t) || !withinVisualHold(t,now)){
+    visualHold=VisualHold();
+    return false;
+  }
+  mainT=t;
+  return true;
+}
+
 void sendUiFrame(){
   static unsigned long last=0;
   const bool due=millis()-last>=33;
@@ -1739,12 +1920,13 @@ void sendUiFrame(){
   audioRecheck=false;
   if(due)last=millis();
 
-  RadarTarget mainT;bool hasMain=radarPowerOn&&radarSeen&&getBestFrontTarget(mainT);
+  RadarTarget mainT;const bool fcw=radarPowerOn&&radarSeen&&getBestFrontTarget(mainT);
   // A mode/session change must not leave the previous GPIO levels latched
   // until the next display frame. Do not send an extra UART packet.
-  if(!due){updateWarnings(hasMain,mainT);return;}
+  const uint8_t warning=updateWarnings(fcw,mainT);
+  if(!due)return;
+  const bool hasMain=selectVisualMain(fcw,mainT);
   RadarTarget sec[MAX_SECONDARY_TARGETS];uint8_t n=collectSecondary(hasMain?&mainT:nullptr,sec);
-  const uint8_t warning=updateWarnings(hasMain,mainT);
 
   UiFrame f={};f.magic=FRAME_MAGIC;f.version=PROTOCOL_VERSION;f.size=sizeof(UiFrame);
   f.sequence=++uiSequence;f.radarPower=radarPowerOn;f.radarSeen=radarSeen;f.radarWorking=radarWorking;
@@ -1844,7 +2026,7 @@ void updateStatusLed(){
 
 void setup(){
   Serial.begin(115200);
-  sessionNonce=esp_random()%2097151u+1;
+  sessionNonce=esp_random()%1048575u+1;
   loadLaneSettings();
   pinMode(HEATER_CURRENT_ADC_PIN,INPUT);
   analogReadResolution(12);
@@ -1871,5 +2053,6 @@ void loop(){
   sendUiFrame();
   sendDriveInfo();
   expireCityPulse();
+  serviceSoundTest();
   updateStatusLed();
 }

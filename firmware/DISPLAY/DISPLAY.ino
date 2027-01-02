@@ -1,4 +1,4 @@
-// v12.7 TARGET TRACKING
+// v12.8 ADAPTIVE TARGET TRACKING
 /* MATCHED PAIR v12.3 INDEPENDENT_SECTORS | DISPLAY v12.3 + WROOM v12.3.
    5s single-finger settings; radar toggle on release after 1..5s.
    5s two-finger IMU calibration preserved. WROOM settings stored in WROOM NVS.
@@ -2239,6 +2239,7 @@ void updateSmoothSlot(SmoothTarget &slot,const UiTarget *incoming,
     if(now-slot.seen>TARGET_HOLD_MS)slot.active=false;
   }
 }
+void retireTransferredTargets();
 void updateSmoothTargets(){
   unsigned long now=millis();
   float dt=lastSmoothTick?fminf(0.2f,(now-lastSmoothTick)*0.001f):0.04f;
@@ -2251,6 +2252,7 @@ void updateSmoothTargets(){
                              ?&ui.secondary[i]:nullptr;
     updateSmoothSlot(smoothSecondary[i],candidate,now,alpha);
   }
+  if(fresh && modeConfirmed && !cityMode)retireTransferredTargets();
   // Do not show stale targets after a prolonged WROOM outage.
   if(!linkOk){
     smoothMain.active=false;
@@ -3220,13 +3222,31 @@ bool settingsResetConfirm=false,settingsResetPending=false;
 unsigned long settingsResetSentMs=0;
 unsigned long settingsSentMs=0,settingsMessageUntil=0;
 char settingsMessage[28]="";
-const uint8_t SETTING_SENSITIVITY=10, LAST_SETTING=16, SESSION_KEY=17;
-const uint8_t SENSITIVITY_PAGE=7, SETTINGS_PAGE_COUNT=11;
+const uint8_t SETTING_SENSITIVITY=10, LAST_SETTING=19, SESSION_KEY=17;
+const uint8_t SENSITIVITY_PAGE=7, SETTINGS_PAGE_COUNT=12;
 const uint8_t sensitivityChoices[]={1,0,2}; // HIGH, NORMAL, LOW
 const int SENS_TOP=134, SENS_STEP=68, SENS_HEIGHT=58;
-float settingsValues[SESSION_KEY+1]={0,0.5f,1.5f,1,1,1,6,3,0.4f,1.0f,0,1,0,0,0,1,1};
-bool settingsSynced[SESSION_KEY+1]={};
+float settingsValues[LAST_SETTING+1]={0,0.5f,1.5f,1,1,1,6,3,0.4f,1.0f,0,1,0,0,0,1,1,0,0,0};
+bool settingsSynced[LAST_SETTING+1]={};
 float pendingSetting=0;
+// Retire an interrupted outline only when its ID is already drawn in the
+// other role. Keep v12.7 smoothing for unrelated targets and ordinary misses.
+void retireTransferredTargets(){
+  if(!smoothMain.active)return;
+  const bool holding=showExperiment() && (settingsValues[18]==1 || settingsValues[19]==1);
+  const bool normal=settingsValues[10]==0;
+  if(!holding && !normal)return;
+  for(int i=0;i<MAX_SECONDARY_TARGETS;i++){
+    SmoothTarget &s=smoothSecondary[i];
+    if(!s.active || s.value.id!=smoothMain.value.id)continue;
+    if(!holding && s.measuredX<=220.0f)continue;
+    if(s.interrupted!=smoothMain.interrupted){
+      if(s.interrupted)s.active=false;
+      else smoothMain.active=false;
+      return;
+    }
+  }
+}
 unsigned long settingsSyncStartedMs=0,settingsLastSyncRequestMs=0;
 const uint8_t CMD_SETTINGS_SET=0x50,CMD_SETTINGS_GET=0x51,CMD_SETTINGS_RESET=0x52;
 const uint8_t CMD_READ_CURRENT=0x60;
@@ -3242,11 +3262,33 @@ const int TEST_LEFT=105,TEST_WIDTH=256,TEST_TOP=285,TEST_HEIGHT=49;
 bool confirmTest=false;
 unsigned long confirmTestMs=0,sessionReplyMs=0;
 uint8_t paintedExperiment=255;
+// Keep confirmed check marks through a menu GET on the same connection.
+// Only settingsSynced permits edits. This cache never grants a session.
+uint32_t confirmedChecks=0;
+bool experimentFits(uint8_t key,uint8_t mode){
+  if(mode>2)return false;
+  switch(key){
+    case 11:case 15:case 16:return true;
+    case 12:return mode==2;             // CITY MODE: LOW
+    case 13:case 14:return mode==1;     // PED ICON, PED WARN: HIGH
+    case 18:case 19:return mode!=2;     // MAIN HOLD, ADAPT HOLD
+    default:return false;
+  }
+}
+bool experimentAvailable(uint8_t key){
+  return modeConfirmed && settingsSynced[SETTING_SENSITIVITY] &&
+         experimentFits(key,(uint8_t)settingsValues[SETTING_SENSITIVITY]);
+}
+bool preferenceKnown(uint8_t key){
+  return linkOk && !needModeSync && millis()-lastFrameMs<350 &&
+         (settingsSynced[key] || (confirmedChecks & (1UL<<key)));
+}
 
 bool sessionKnown(){
   return linkOk && !needModeSync && millis()-lastFrameMs<350 && settingsSynced[SESSION_KEY] && millis()-sessionReplyMs<4500;
 }
 bool sessionLive(){return sessionKnown() && ((uint32_t)settingsValues[SESSION_KEY]&1);}
+bool visualSession(){return sessionLive() && ((uint32_t)settingsValues[SESSION_KEY]&0x800000u);}
 bool settingsStopped(){
   return sessionKnown() && ((uint32_t)settingsValues[SESSION_KEY]&6)==2 &&
          ui.gpsState==2 && ui.gpsSpeed>=0 && ui.gpsSpeed<=0.5f;
@@ -3256,7 +3298,7 @@ bool experimentReady(){
   for(int k=10;k<=LAST_SETTING;k++)if(!settingsSynced[k])return false;
   return true;
 }
-uint8_t firstExperiment(){return 11+2*(settingsPage-SENSITIVITY_PAGE-1);}
+uint8_t firstExperiment(){return settingsPage==11?18:11+2*(settingsPage-SENSITIVITY_PAGE-1);}
 void experimentTap(int x,int y){
   if(settingsAwaiting || settingsResetPending || !sessionKnown())return;
   if(x>=TEST_LEFT && x<TEST_LEFT+TEST_WIDTH && y>=TEST_TOP && y<TEST_TOP+TEST_HEIGHT){
@@ -3264,7 +3306,8 @@ void experimentTap(int x,int y){
     if(!experimentReady())return;
     if(confirmTest && millis()-confirmTestMs<4000){
       confirmTest=false;
-      sendSetting(SESSION_KEY,settingsValues[SESSION_KEY]);
+      const float token=settingsValues[SESSION_KEY];
+      sendSetting(SESSION_KEY,settingsPage>=10?-token:token);
     }else{confirmTest=true;confirmTestMs=millis();settingsMenuDirty=true;}
     return;
   }
@@ -3273,7 +3316,12 @@ void experimentTap(int x,int y){
     const int top=EXP_TOP+row*EXP_STEP;
     if(y>=top && y<top+EXP_HEIGHT){
       const uint8_t key=firstExperiment()+row;
+      if(!experimentAvailable(key))return;
       confirmTest=false;
+      if(sessionLive() && !settingsValues[key] && (key==11 || key==12 || key==14)){
+        snprintf(settingsMessage,sizeof(settingsMessage),"END TEST FIRST");
+        settingsMessageUntil=millis()+1800;settingsMenuDirty=true;return;
+      }
       sendSetting(key,1-settingsValues[key]);
       return;
     }
@@ -3316,10 +3364,10 @@ void settingReply(const uint8_t *packet){
     }
     return;
   }
-  if(key<1||key>SESSION_KEY)return;
+  if(key<1||key>LAST_SETTING)return;
   if(!isfinite(value))return;
   if(key>SETTING_SENSITIVITY && (!linkOk || needModeSync || millis()-lastFrameMs>=350))return;
-  if(key>SETTING_SENSITIVITY && key<=LAST_SETTING && value!=0 && value!=1)return;
+  if(key>SETTING_SENSITIVITY && key!=SESSION_KEY && value!=0 && value!=1)return;
   if(key==SESSION_KEY){
     if(value<8 || value>16777215 || value!=(float)(uint32_t)value)return;
     if(!((uint32_t)value&1))drive.flags&=~4;
@@ -3335,12 +3383,13 @@ void settingReply(const uint8_t *packet){
   if(settingsSynced[key] && settingsValues[key]==value && !settingsResetPending &&
      !(settingsAwaiting && settingsPendingKey==key))return;
   settingsValues[key]=value;settingsSynced[key]=true;
+  if(key>SETTING_SENSITIVITY && key!=SESSION_KEY)confirmedChecks|=1UL<<key;
   if(settingsResetPending){
-    bool all=true;for(uint8_t k=1;k<=SESSION_KEY;k++)all&=settingsSynced[k];
+    bool all=true;for(uint8_t k=1;k<=LAST_SETTING;k++)all&=settingsSynced[k];
     if(all){settingsResetPending=false;settingsResetConfirm=false;
-      const float defaults[]={0,0.5f,1.5f,1,1,1,6,3,0.4f,1.0f,0,1,0,0,0,1,1};
+      const float defaults[]={0,0.5f,1.5f,1,1,1,6,3,0.4f,1.0f,0,1,0,0,0,1,1,0,0,0};
       bool match=((uint32_t)settingsValues[SESSION_KEY]&5)==0;
-      for(uint8_t k=1;k<=LAST_SETTING;k++)match&=settingsValues[k]==defaults[k];
+      for(uint8_t k=1;k<=LAST_SETTING;k++)if(k!=SESSION_KEY)match&=settingsValues[k]==defaults[k];
       snprintf(settingsMessage,sizeof(settingsMessage),"%s",match?"DEFAULTS ACTIVE":"RESET INCOMPLETE");
       settingsMessageUntil=millis()+2400;
     }
@@ -3349,10 +3398,10 @@ void settingReply(const uint8_t *packet){
     settingsAwaiting=false;
     // A preference reply is followed by a separate session status. If it is
     // lost, do not continue to show an old permission as live.
-    if(key>SETTING_SENSITIVITY && key<=LAST_SETTING)settingsSynced[SESSION_KEY]=false;
+    if(key>SETTING_SENSITIVITY && key!=SESSION_KEY)settingsSynced[SESSION_KEY]=false;
     const bool mismatch=key==SESSION_KEY?sessionLive()!=(pendingSetting!=0):value!=pendingSetting;
     snprintf(settingsMessage,sizeof(settingsMessage),"%s",mismatch?"NOT APPLIED":
-      key==SESSION_KEY?(sessionLive()?"TEST ACTIVE":"TEST OFF"):key>10?"SAVED / TEST OFF":"VALUE ACTIVE");
+      key==SESSION_KEY?(sessionLive()?(visualSession()?"VISUAL ONLY":"TEST ACTIVE"):"TEST OFF"):key>10?"SAVED":"VALUE ACTIVE");
     settingsMessageUntil=millis()+1800;
   }
   settingsMenuDirty=true;
@@ -5593,38 +5642,43 @@ void drawDiagnosticMeasurements(){
 // The check mark is the WROOM preference. The badge shows session eligibility.
 const char *experimentBadge(uint8_t key){
   if(settingsAwaiting && settingsPendingKey==key)return "WAIT";
-  if(!settingsSynced[key] || needModeSync || !linkOk || millis()-lastFrameMs>=350)return "----";
+  if(!preferenceKnown(key))return "----";
+  if(!settingsSynced[key] || !modeConfirmed || !settingsSynced[SETTING_SENSITIVITY])return "WAIT";
+  if(!experimentAvailable(key))return "IDLE";
   if(!settingsValues[key])return "OFF";
   if(!sessionKnown())return "----";
   if(!sessionLive())return "SAVED";
-  if(!modeConfirmed)return "WAIT";
-  if(key==11)return "ARMED";
-  if(key==12 && settingsValues[10]!=2)return "LOW";
-  if((key==13 || key==14) && settingsValues[10]!=1)return "HIGH";
+  if(visualSession() && (key==11 || key==12 || key==14))return "IDLE";
   if(key==14 && (!settingsSynced[4] || !settingsValues[4]))return "MUTE";
-  if(key==16 && !settingsValues[15] && !(settingsValues[13] && settingsValues[10]==1))return "IDLE";
-  return "LIVE";
+  if(key==16 && !settingsValues[15] && !(settingsValues[13] && experimentAvailable(13)))return "IDLE";
+  // The protocol reports permission, not a detected object or an audio event.
+  return "ARMED";
 }
 
 void drawExperimental(){
   const uint16_t accent=RGB565(80,240,200),dim=RGB565(145,185,215);
-  const char *labels[]={"PASS-BY","CITY MODE","PED ICON","PED WARN","TRUCK ICON","CLASS HOLD"};
+  const char *labels[]={"PASS-BY","CITY MODE","PED ICON","PED WARN","TRUCK ICON","CLASS HOLD",
+                        "", "MAIN HOLD","ADAPT HOLD"};
   for(int i=0;i<2;i++){
     const int y=EXP_TOP+EXP_STEP*i;
     const uint8_t k=firstExperiment()+i;
-    const bool known=settingsSynced[k] && !needModeSync && linkOk && millis()-lastFrameMs<350;
+    const bool known=preferenceKnown(k);
+    const bool enabled=experimentAvailable(k);
     const bool checked=known && settingsValues[k]==1;
     const char *badge=experimentBadge(k);
-    const uint16_t ink=badge[0]=='L' && badge[1]=='I'?accent:badge[0]=='W'?RGB565_YELLOW:dim;
-    menuGlyphBg=checked?RGB565(12,65,66):RGB565(13,26,36);
-    drawMenuPanel(EXP_LEFT,y,EXP_WIDTH,EXP_HEIGHT,menuGlyphBg,checked?accent:RGB565(44,75,91));
-    gfx->drawRoundRect(82,y+17,34,34,6,checked?accent:dim);
-    if(!known)menuSmoothText(93,y+26,"?",dim,12);
+    const uint16_t gray=RGB565(184,184,184);
+    const uint16_t ink=!enabled?gray:badge[0]=='A'?accent:badge[0]=='W'?RGB565_YELLOW:dim;
+    const uint16_t box=enabled?(checked?accent:dim):gray;
+    menuGlyphBg=!enabled?RGB565(32,32,32):checked?RGB565(12,65,66):RGB565(13,26,36);
+    drawMenuPanel(EXP_LEFT,y,EXP_WIDTH,EXP_HEIGHT,menuGlyphBg,
+                  !enabled?RGB565(104,104,104):checked?accent:RGB565(44,75,91));
+    gfx->drawRoundRect(82,y+17,34,34,6,box);
+    if(!known)menuSmoothText(93,y+26,"?",box,12);
     if(checked)for(int j=-1;j<=1;j++){
-      gfx->drawLine(89,y+33+j,96,y+40+j,accent);
-      gfx->drawLine(96,y+40+j,109,y+26+j,accent);
+      gfx->drawLine(89,y+33+j,96,y+40+j,box);
+      gfx->drawLine(96,y+40+j,109,y+26+j,box);
     }
-    menuSmoothText(127,y+23,labels[k-11],RGB565_WHITE,17);
+    menuSmoothText(127,y+23,labels[k-11],enabled?RGB565_WHITE:gray,17);
     menuSmoothText(322,y+26,badge,ink,12);
   }
   const bool live=sessionLive(),ready=experimentReady();
@@ -5637,8 +5691,8 @@ void drawExperimental(){
   menuGlyphBg=RGB565_BLACK;
   gfx->fillRect(69,341,328,20,RGB565_BLACK);
   const bool message=settingsMessageUntil && (int32_t)(settingsMessageUntil-millis())>0;
-  menuCentered(343,waiting?"SYNC IN PROGRESS":confirmTest?"ALL CHECKED OPTIONS":message?settingsMessage:
-    live?"TEST ACTIVE":!sessionKnown()?"SYNC REQUIRED":((uint32_t)settingsValues[SESSION_KEY]&4)?"CHECK NVS":
+  menuCentered(343,waiting?"SYNC IN PROGRESS":confirmTest?(settingsPage>=10?"VISUAL ONLY":"ALL CHECKED OPTIONS"):message?settingsMessage:
+    live?(visualSession()?"VISUAL ONLY":"TEST ACTIVE"):!sessionKnown()?"SYNC REQUIRED":((uint32_t)settingsValues[SESSION_KEY]&4)?"CHECK NVS":
     !ready?"STOP / CHECK GPS":"TEST OFF",dim,12);
 }
 
@@ -5650,7 +5704,7 @@ void drawSettingsMenu(){
   gfx->fillScreen(RGB565_BLACK);
   menuCentered(54,"SETTINGS",RGB565(70,240,225),17);
   static const char *pages[]={"MAIN TARGET","WARN SECTOR","CORRIDOR","SOUND","TTC","DIAGNOSTIC","DEFAULTS","SENSITIVITY",
-    "EXPERIMENTAL 1/3","EXPERIMENTAL 2/3","EXPERIMENTAL 3/3"};
+    "EXPERIMENTAL 1/4","EXPERIMENTAL 2/4","EXPERIMENTAL 3/4","EXPERIMENTAL 4/4"};
   static_assert(sizeof(pages)/sizeof(pages[0])==SETTINGS_PAGE_COUNT,"settings pages");
   menuCentered(94,pages[settingsPage],RGB565(145,185,215),15);
   if(settingsPage==0){
@@ -5722,6 +5776,7 @@ void settingsTap(int x,int y){
       if(!settingsResetConfirm){settingsResetConfirm=true;settingsMenuDirty=true;}
       else{
         settingsResetPending=true;settingsResetSentMs=millis();
+        confirmedChecks=0;
         settingsSynced[SESSION_KEY]=false;
         for(uint8_t k=1;k<=LAST_SETTING;k++)settingsSynced[k]=false;
         sendCmd(CMD_SETTINGS_RESET);
@@ -6649,6 +6704,7 @@ bool retryAttitudeCalibration(){
 
 void syncSensitivity(){
   if(needModeSync){
+    confirmedChecks=0;
     if(settingsSynced[SESSION_KEY])settingsMenuDirty=true;
     settingsSynced[SESSION_KEY]=false;confirmTest=false;
     settingsSynced[SETTING_SENSITIVITY]=false;
@@ -6694,7 +6750,7 @@ void loop(){
   }
   if(settingsMenu && millis()-settingsLastSyncRequestMs>3000){
     bool allSynced=true;
-    for(uint8_t k=1;k<=SESSION_KEY;k++)if(!settingsSynced[k])allSynced=false;
+    for(uint8_t k=1;k<=LAST_SETTING;k++)if(!settingsSynced[k])allSynced=false;
     if((!allSynced || settingsPage>SENSITIVITY_PAGE) && !settingsAwaiting && !settingsResetPending && linkOk){
       // Repeat GET without clearing already received values.
       sendCmd(CMD_SETTINGS_GET);
@@ -6722,6 +6778,7 @@ void loop(){
     settingsAwaiting=false;
     if(settingsPendingKey==SETTING_SENSITIVITY)invalidateMode();
     if(settingsPendingKey>10){
+      confirmedChecks&=~(1UL<<settingsPendingKey);
       settingsSynced[settingsPendingKey]=false;
       settingsSynced[SESSION_KEY]=false;confirmTest=false;
     }
